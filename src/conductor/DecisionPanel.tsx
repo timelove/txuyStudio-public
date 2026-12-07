@@ -298,7 +298,7 @@ export function DecisionPanel({
               return (
                 <div
                   key={`${p.tabId}-${p.dispatchedMs}`}
-                  className="mx-chip flex items-center gap-2 border border-[var(--mx-border)] bg-[var(--mx-surface-soft)] px-2.5 py-1.5 text-xs"
+                  className="flex items-center gap-2 rounded-[var(--mx-radius)] px-2 py-1.5 text-xs transition-colors hover:bg-[var(--mx-hover-bg)]"
                 >
                   <span
                     aria-hidden
@@ -359,7 +359,7 @@ export function DecisionPanel({
             {queuedItems.map((i) => (
               <div
                 key={i.id}
-                className="mx-chip flex items-center gap-2 border border-[var(--mx-border)] bg-[var(--mx-surface-soft)] px-2.5 py-1.5 text-xs"
+                className="mx-chip flex items-center gap-2 border border-[var(--mx-border)] bg-[var(--mx-card-inner)] px-2.5 py-1.5 text-xs"
               >
                 <span aria-hidden className="h-2 w-2 shrink-0 rounded-full" style={{ background: "#3b82f6" }} />
                 <span className="min-w-0 flex-1 truncate text-[var(--mx-text)]" title={i.text}>
@@ -405,7 +405,7 @@ export function DecisionPanel({
         )}
         {/* 编排卡(P3b):多步接力计划,置顶于决策卡之前。 */}
         {visiblePlans.length > 0 && (
-          <ul className="mb-2 flex flex-col gap-1.5">
+          <ul className="mb-2 flex flex-col">
             {visiblePlans.map((p) => (
               <PlanCard
                 key={p.id}
@@ -440,7 +440,7 @@ export function DecisionPanel({
             {t("conductor.decision.filterEmpty")}
           </div>
         ) : (
-          <ul className="flex flex-col gap-1.5">
+          <ul className="flex flex-col">
             {filtered.map((d) => (
               <DecisionCard
                 key={d.id}
@@ -545,8 +545,8 @@ function DecisionCard({
   const handled = card.status !== "proposed";
   return (
     <li
-      className={`mx-chip group/card flex flex-col gap-1.5 border bg-[var(--mx-surface-soft)] px-2.5 py-2 text-xs transition-colors ${
-        handled ? "border-transparent opacity-60 hover:opacity-100" : "border-[var(--mx-border)]"
+      className={`group/card flex flex-col gap-1.5 border-b border-[var(--mx-border-soft)] px-2.5 py-2 text-xs transition-colors last:border-b-0 hover:bg-[var(--mx-hover-bg)] ${
+        handled ? "opacity-60 hover:opacity-100" : ""
       }`}
     >
       {/* 摘要行:状态点 + 摘要 + kind 标签 + 自动徽标 + 来源/状态 + 时间 + hover 删除。 */}
@@ -982,8 +982,8 @@ function PlanCard({
     });
   return (
     <li
-      className={`mx-chip flex flex-col gap-1.5 border bg-[var(--mx-surface-soft)] px-2.5 py-2 text-xs ${
-        plan.status === "halted" ? "border-[#ef444466]" : "border-[var(--mx-border)]"
+      className={`flex flex-col gap-1.5 border-b border-[var(--mx-border-soft)] px-2.5 py-2 text-xs transition-colors last:border-b-0 hover:bg-[var(--mx-hover-bg)] ${
+        plan.status === "halted" ? "border-l-2 border-l-[#ef4444aa]" : ""
       }`}
     >
       {/* 头行:状态点 + goal + 进度 x/N + 状态徽标 + 时间。 */}

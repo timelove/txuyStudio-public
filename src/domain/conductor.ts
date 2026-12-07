@@ -352,9 +352,6 @@ export type ConductorSnapshot = {
   /** Agent 实况拍(2026-11-19,新的在前;冷启动基线,增量走 conductor-tool-event;
    *  旧后端缺,兜底 [])。 */
   toolBeats?: ToolBeat[];
-  /** 实况 XP 总账(2026-11-19 记录化:后端权威累计,跨重启不清零;旧后端缺,兜底 0
-   *  → 前端退回窗口播种)。StageConsole 冷启动起步值。 */
-  stageXp?: number;
   /** 最近一次大脑调用失败原因(运行期;null = 正常或从未失败)。决策流空态展示。 */
   lastBrainError: string | null;
   generatedMs: number;
@@ -378,9 +375,9 @@ export type ToolBeat = {
 /** `conductor-tool-event` 载荷:本帧新拍的数组(多数 1 条)。 */
 export type ConductorToolEventPayload = { beats: ToolBeat[] };
 
-/** `conductor_tool_beats` 只读命令返回(2026-11-19 记录化):最近 80 拍 + XP 总账。
+/** `conductor_tool_beats` 只读命令返回(2026-11-19 记录化):最近 80 拍。
  *  与快照的区别 = 无 ack 副作用(主窗口安全拉取)。 */
-export type StageBeatsReadonly = { beats: ToolBeat[]; xp: number };
+export type StageBeatsReadonly = { beats: ToolBeat[] };
 
 /** 实况拍归并(快照基线 + 事件增量两路汇聚):按 seq 去重,新的在前,截前 80 条。
  *  快照拉取期间又到的事件不会丢——后到的 seq 总能胜出重排。 */
@@ -529,6 +526,63 @@ export function useConductorVerdicts(
     return () => window.clearInterval(id);
   }, [verdicts]);
   return verdicts;
+}
+
+/**
+ * pane 孵化器(2026-11-26 用户:「消息框输入消息,按钮自动放入该项目的孵化,能看到
+ * 列表随时取消,防止用户介入」):AI pane 输入框一键把消息排队成孵化条目——不打断
+ * 正在跑的轮次,会话空闲终态(Finished/Idle)由后端 dispatch_queued 链自动补投,
+ * 无需指挥台任何开关(人已确认意图的延迟执行)。列表 = targets 命中本会话的
+ * pending+queued 条目;`conductor-event`(kind=inbox)驱动刷新(补投投出后列表
+ * 自动收条)。非 Tauri 环境 invoke 失败按空列表兜底(按钮点了无效,不报错)。
+ */
+export function useIncubator(projectId: string | null | undefined, tabId: string | null | undefined): {
+  items: InboxItem[];
+  incubate: (text: string) => Promise<boolean>;
+  cancel: (id: string) => void;
+} {
+  const [items, setItems] = useState<InboxItem[]>([]);
+  const refresh = useCallback(() => {
+    if (!projectId || !tabId) {
+      setItems([]);
+      return;
+    }
+    invoke<InboxItem[]>("conductor_inbox_pending_for", { projectId, tabId })
+      .then((v) => setItems(v))
+      .catch(() => {});
+  }, [projectId, tabId]);
+  useEffect(() => {
+    refresh();
+    const un = listen<ConductorEventPayload>("conductor-event", (e) => {
+      if (e.payload.kind === "inbox") refresh();
+    });
+    return () => {
+      void un.then((f) => f());
+    };
+  }, [refresh]);
+  const incubate = useCallback(
+    async (text: string) => {
+      const t = text.trim();
+      if (!projectId || !tabId || !t) return false;
+      try {
+        await invoke("conductor_inbox_incubate", { text: t, projectId, tabId });
+        refresh();
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [projectId, tabId, refresh],
+  );
+  const cancel = useCallback(
+    (id: string) => {
+      invoke("conductor_inbox_remove", { id })
+        .catch(() => {})
+        .then(refresh);
+    },
+    [refresh],
+  );
+  return { items, incubate, cancel };
 }
 
 /** 指挥台宽限代批落定留痕(2026-11-18 用户:「自动批准后消息流中的批准卡消失」):

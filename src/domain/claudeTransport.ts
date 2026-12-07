@@ -11,6 +11,7 @@ import {
   patchToolBlock,
 } from "./claudeStream";
 import { RETRY_DELAYS_MS, RETRY_MAX_ATTEMPTS, isRetryableApiError } from "./claudeRetry";
+import type { PaneAttachment } from "./paneAttachments";
 import { claudeStatusRegistry } from "./claudeStatusRegistry";
 import { summarize } from "./claudeStream";
 import { fetchAiCliSessions, mostRecentSessionInCwd } from "./aiCliSessions";
@@ -18,6 +19,16 @@ import { fetchAiCliSessions, mostRecentSessionInCwd } from "./aiCliSessions";
 /** 默认恢复已认领的 session id(app 生命周期级):多个恢复的 claude tab 各自认领不同历史会话,
  * 避免两条 claude 进程 --resume 同一 session 导致上下文互相分支。 */
 const autoResumedSessionIds = new Set<string>();
+
+// —— 意外退出(eof)自动续接(2026-12-01,用户:「当自动压缩后,主动继续上次的会话,不然每次
+// 自动压缩不就断开了么」;实测死亡时刻转录无 compact 活动,根因是 claude 长进程意外死亡
+// ——killed=false EOF——此前只置 Error 等用户下次发消息才重启,会话就断在那)。
+/** eof 后延迟再 --resume 重启(给错误态一个展示节拍,也躲开进程退出后的清理竞态)。 */
+const AUTO_RESUME_DELAY_MS = 2000;
+/** 事故窗口:窗口内再次 eof 算同一事故累加次数,过窗重新计(隔夜偶发崩不消耗次数)。 */
+const AUTO_RESUME_WINDOW_MS = 60_000;
+/** 同一事故自动续接上限(超限保持 eof 错误态等手动处理,防 claude 环境性坏掉时无限重启循环)。 */
+const AUTO_RESUME_MAX_ATTEMPTS = 3;
 
 /**
  * claude 自渲染对话的 transport(仿 `TauriPtyTransport` 但不实现 `TerminalTransport` 接口)。
@@ -117,6 +128,12 @@ export class ClaudeTransport {
   private starting = false;
   /** 当前轮 prompt(API error 重试时重发用)。send/approveTool 记录,clear 清 null。 */
   private lastPrompt: string | null = null;
+
+  /** 意外退出(eof)自动续接状态:timer 武装中待重启;attempts/lastAt 做事故窗口计数
+   *  (见 scheduleAutoResume)。timer 仅在 eof 且无重试链在途时武装。 */
+  private autoResumeTimer: ReturnType<typeof setTimeout> | null = null;
+  private autoResumeAttempts = 0;
+  private autoResumeLastAt = 0;
 
   /** 软中断在途标志:interrupt() 已发 control_request interrupt,等 CLI 回 result。
    * handleEvent 收 result 时据此拦截——CLI 的软中断 result 是 error_during_execution
@@ -326,9 +343,12 @@ export class ClaudeTransport {
     }
   }
 
-  /** 发送一条消息(写 stdin stream-json user 消息;进程未启/已死则先 ensureStarted)。 */
-  async send(prompt: string): Promise<void> {
-    console.log("[ClaudeTransport] send", { tabId: this.tabId, prompt: prompt.slice(0, 80), started: this.started, dead: this.dead, hasStartPromise: !!this.startPromise });
+  /** 发送一条消息(写 stdin stream-json user 消息;进程未启/已死则先 ensureStarted)。
+   *  attachments(2026-11-26):输入框附件(图片走 base64 image block,非图片路径文本)。
+   *  附件只随首发送走——API 重试重发(lastPrompt)不带附件(claude CLI 收到即消费,
+   *  重发再带会重复投图;极端场景「带图消息失败重试」人重选即可,别自动重放二进制)。 */
+  async send(prompt: string, opts?: { attachments?: PaneAttachment[] }): Promise<void> {
+    console.log("[ClaudeTransport] send", { tabId: this.tabId, prompt: prompt.slice(0, 80), started: this.started, dead: this.dead, hasStartPromise: !!this.startPromise, attachments: opts?.attachments?.length ?? 0 });
     if (this.sendingPromise) {
       // 上一轮还在路上,串行等待避免并发写 stdin 致 busy 错误。
       await this.sendingPromise.catch(() => {});
@@ -344,7 +364,7 @@ export class ClaudeTransport {
     this.state = appendUserMessage(this.state, prompt);
     this.emit();
 
-    this.sendingPromise = this.doSend(prompt);
+    this.sendingPromise = this.doSend(prompt, undefined, opts?.attachments);
     try {
       await this.sendingPromise;
     } finally {
@@ -352,7 +372,7 @@ export class ClaudeTransport {
     }
   }
 
-  private async doSend(prompt: string, allowedTools?: string[]) {
+  private async doSend(prompt: string, allowedTools?: string[], attachments?: PaneAttachment[]) {
     // 1) 先确保 listen 已挂(防丢首批事件)。listen 幂等(已有则跳过)。
     await this.ensureListening();
     // 2) 确保长进程在跑(首发/崩溃/中断后重启)。allowedTools 仅在 ensureStarted 实际启动时透传
@@ -367,6 +387,7 @@ export class ClaudeTransport {
         projectId: this.projectId,
         tabId: this.tabId,
         prompt,
+        attachments: attachments?.length ? attachments : null,
       });
     } catch (err) {
       this.handleEvent({
@@ -1206,6 +1227,11 @@ export class ClaudeTransport {
   stop(): void {
     // 关 tab/项目:清重试定时器,防对已 kill 会话 invoke。
     this.cancelRetry();
+    // 清自动续接定时器(同上:pane 已关,不该再拉起进程)。
+    if (this.autoResumeTimer) {
+      clearTimeout(this.autoResumeTimer);
+      this.autoResumeTimer = null;
+    }
     if (this.emitRafId !== null) {
       cancelAnimationFrame(this.emitRafId);
       this.emitRafId = null;
@@ -1243,6 +1269,12 @@ export class ClaudeTransport {
         this.cancelRetry();
       } else if (this.retryState && this.retryState.timer === null) {
         this.scheduleRetry(this.retryState.prompt, payload.reason);
+      }
+      // 意外退出(eof=后端读循环 killed=false EOF 专用 reason;interrupted/启动失败/claude
+      // 缺失均非 eof):自动 --resume 续接,不再等用户下次发消息才重启。重试链在途时跳过
+      // ——重试定时器自会 ensureStarted 重启,双通道并发重启多余。
+      if (payload.reason === "eof" && !this.retryState) {
+        this.scheduleAutoResume();
       }
     } else if (payload.kind === "result") {
       // result 驱动重试:成功 → 取消(序列干净结束);失败 → scheduleRetry(内部四道闸判可重试/次数)。
@@ -1377,6 +1409,78 @@ export class ClaudeTransport {
       clearTimeout(this.retryState.timer);
     }
     this.retryState = null;
+  }
+
+  /**
+   * 意外退出(eof)后安排自动续接:延迟 AUTO_RESUME_DELAY_MS 后 --resume 重启(init 握手
+   * 由 starting 旗标压成 idle,不误显 busy)。事故计数:AUTO_RESUME_WINDOW_MS 内再次 eof
+   * 算同一事故累加 attempts,超上限放弃(保持 eof 错误展示,防 claude 环境性坏掉时无限
+   * 重启循环);过窗(静置数小时后偶发崩/隔天崩)按新事故重新计次。进程死亡时若有轮次在跑,
+   * 该轮已随进程消失——续接成功后插 notice 告知用户,不自动重发丢失的 prompt(任务重放
+   * 有副作用风险,由用户决定)。
+   */
+  private scheduleAutoResume() {
+    if (this.autoResumeTimer) {
+      clearTimeout(this.autoResumeTimer);
+      this.autoResumeTimer = null;
+    }
+    const now = Date.now();
+    if (now - this.autoResumeLastAt > AUTO_RESUME_WINDOW_MS) {
+      this.autoResumeAttempts = 0; // 距上次事故已过窗口:按新事故重新计次。
+    }
+    this.autoResumeAttempts += 1;
+    this.autoResumeLastAt = now;
+    if (this.autoResumeAttempts > AUTO_RESUME_MAX_ATTEMPTS) {
+      console.warn(
+        `[ClaudeTransport] auto-resume: 放弃(60s 内连续死亡 ${this.autoResumeAttempts} 次),保持错误态等手动处理`,
+      );
+      return;
+    }
+    this.autoResumeTimer = setTimeout(() => void this.autoResumeNow(), AUTO_RESUME_DELAY_MS);
+  }
+
+  /** 自动续接定时器到点:--resume 重启(走 ensureStarted,mode/effort/model/addDirs/
+   *  providerEnv 快照一致性检测照常生效)+ 插 auto_resumed notice。守卫:等待期间用户已
+   *  手动重启(send/interrupt 链)则 dead=false,直接跳过。 */
+  private async autoResumeNow() {
+    this.autoResumeTimer = null;
+    if (!this.dead || this.started) return;
+    if (this.sendingPromise) {
+      await this.sendingPromise.catch(() => {});
+      if (!this.dead || this.started) return; // 等待期间被手动链路重启。
+    }
+    // init 是启动握手非对话轮:starting 旗标把 init 后的 status 压回 idle(同 start() 语义)。
+    this.starting = true;
+    try {
+      await this.ensureStarted();
+      // 续接成功:插 notice(每次事故一条,id 带时间戳不去重)。spawn 成功即插(init 尚未到
+      // 也先给 UI「已自动续接」反馈)。渲染文案由 ClaudePane i18n(transport 层无 i18n 上下文)。
+      const id = `notice:auto_resumed:${Date.now()}`;
+      this.state = {
+        ...this.state,
+        messages: [
+          ...this.state.messages,
+          {
+            id,
+            role: "notice" as const,
+            notice: { kind: "auto_resumed" as const, summary: "" },
+            blocks: [],
+            timestamp: new Date().toISOString(),
+            streaming: false,
+          },
+        ],
+        messageIndex: new Map(this.state.messageIndex).set(id, this.state.messages.length),
+      };
+      this.emit();
+    } catch (err) {
+      // startSession 失败只 throw 不 emit(与 doSend/restart 调用方约定同款):这里统一转 terminated。
+      this.handleEvent({
+        kind: "terminated",
+        reason: typeof err === "string" ? err : String(err),
+      });
+    } finally {
+      if (this.dead) this.starting = false; // spawn 失败立即清;成功路径由 handleEvent(init) 清。
+    }
   }
 
   /**

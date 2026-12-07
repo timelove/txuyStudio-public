@@ -429,11 +429,10 @@ export function AppShell({
         if (pending?.provider === "claude") {
           t.setResumeSessionId(pending.sessionId);
           pendingResumeRef.current.delete(key);
-        } else if (!manualAddedTabIdsRef.current.has(tabId)) {
-          // hydrate 恢复的 claude tab(非本会话手动新建、无显式恢复注入):首启默认接续本 cwd
-          // 最近一条历史会话——「打开即接着上次聊」。拉取/认领/降级逻辑在 transport.startSession。
-          t.enableAutoResumeLatest();
         }
+        // 2026-12-07 用户需求改向:hydrate 恢复的 claude tab 不再静默 autoResumeLatest,
+        // 改由 ClaudePane 出「继续之前的任务?」询问卡(快捷点击继续/新会话)——知情
+        // 选择权替代全自动(enableAutoResumeLatest API 保留,transport 语义不变)。
         pool.set(key, t);
       } else {
         // 复用实例时确保 paneId 已补全(detach/重连等场景 key 不变但 paneId 可能缺失)。
@@ -1018,12 +1017,6 @@ export function AppShell({
   );
 
   // 顶栏切换钉住。钉新项目时受上限约束(取消钉住不受限)。
-  const handleTogglePin = useCallback((projectId: string) => {
-    setPinnedProjectIds((prev) => {
-      if (prev.includes(projectId)) return prev.filter((id) => id !== projectId);
-      return prev.length >= MAX_PINNED_PROJECTS ? prev : [...prev, projectId];
-    });
-  }, []);
 
   // + 菜单历史项点击:恢复项目(App.tsx 调后端移回打开列表并设 active),
   // 成功后立即钉住到并排视图(用户预期:点历史 = 回到眼前,而不是只出现在下拉里)。
@@ -1100,6 +1093,27 @@ export function AppShell({
       spool.delete(key);
     }
   }, []);
+
+  // 顶栏切换钉住。钉新项目时受上限约束(取消钉住不受限)。
+  // 取消钉住(2026-11-26 用户:「取消钉住后,也要自动杀死所有的运行进程」):unpin 是用户
+  // 显式「收起该项目」——B 计划只回收 PTY 留 claude/codex 长进程(切走场景 --resume 续接
+  // 是特性),unpin 则连长进程一起杀(releaseProjectTransports:PTY/claude/codex/`!` 命令
+  // 全量 stop+kill+清池;tree 保留,再 pin 回 AI tab 重新 spawn --resume 续接,历史不丢,
+  // 丢的只是运行中轮次——正是用户要的「收起即停」)。边界:unpin 的是当前 active 项目不杀
+  // ——它仍因 active 兜底保持可见渲染,杀了眼前会话即断;之后切走 active 走 B 计划现状。
+  const handleTogglePin = useCallback(
+    (projectId: string) => {
+      const wasPinned = pinnedProjectIds.includes(projectId);
+      setPinnedProjectIds((prev) => {
+        if (prev.includes(projectId)) return prev.filter((id) => id !== projectId);
+        return prev.length >= MAX_PINNED_PROJECTS ? prev : [...prev, projectId];
+      });
+      if (wasPinned && projectId !== activeProjectId) {
+        releaseProjectTransports(projectId);
+      }
+    },
+    [pinnedProjectIds, activeProjectId, releaseProjectTransports],
+  );
 
   // 删除项目:前端乐观清理(transport 池按 `${projectId}::` 前缀批量 stop+delete、删 tree、
   // 取消钉住、清焦点),再 await 后端 close_project(kill PTY + 移除记录 + 落盘)。

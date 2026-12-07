@@ -195,11 +195,38 @@ export function normalizeCwdForCompare(cwd: string | null | undefined): string {
 }
 
 /**
+ * 工具碎片会话判定(2026-12-02「恢复最近会话捡到碎片」修复)。
+ *
+ * 背景:headless 工具跑 `claude -p` / `codex exec`(如 openviking 记忆插件的 relevance
+ * compressor、各类一次姓提炼)会在**项目 cwd 的会话目录**里留下微型会话 jsonl——
+ * 实测碎片 = 1 条 user(工具系统 prompt,"You are a ... utility")+ 1 条 assistant,
+ * title 回退链(ai-title > summary > 首条 user 行截 60 字符)兜出来的就是工具 prompt 原文。
+ * 这些碎片的 lastAt 恒最新,「恢复最近会话」不加甄别会捡到它:tab 被重启/首启时
+ * --resume 挂上碎片会话 + 回填也只有碎片那 20 来行——真会话(几万行)从消息流消失,
+ * 列表短到滚不动(用户口径:「处理完之后,之前的记录都没了,列表滚动不了,只有已处理的」;
+ * 碎片恰好是处理建议卡触发插件压缩记忆时产生,所以「处理完」后高发)。
+ *
+ * 判据(命中任一即视为碎片,跳过):
+ * ① messageCount < 3:值得自动续接的会话至少两轮问答(碎片恒 2);纯一次姓问答会话
+ *   被跳过可接受——自动恢复取更早的真会话仍比挂上碎片强;
+ * ② 首条用户消息是工具系统 prompt 或探针(经 title 回退链可见):/^you are (a|an) /i
+ *   (工具系统 prompt)或 /^reply with exactly/i(连通性探针,本仓 muxy_rust 会话目录
+ *   实测 3 条消息的 "reply with exactly: ok" 碎片恰越过 ① 的门槛)——正经用户输入
+ *   不会这么开头,兜住 messageCount 更高格式的碎片。
+ */
+function isUtilityFragment(it: AiCliSessionListItem): boolean {
+  if ((it.messageCount ?? 0) < 3) return true;
+  const t = it.title ?? "";
+  return /^you are (a|an) /i.test(t) || /^reply with exactly/i.test(t);
+}
+
+/**
  * 取**当前工作空间(cwd)下**最近一条会话(同目录才纳入,跨项目不混)。
  *
  * 设计原则(用户明确):「当前工作空间下统一性」--自动恢复 / ↻「恢复上一次」都必须是同目录的会话,
  * 不能取到别的项目的最近会话。cwd 比较走 [[normalizeCwdForCompare]](去 verbatim 前缀 + 小写),
  * 容忍 `\\?\D:\...` 与 `D:\...` 形态差异。无匹配返回 null(调用方降级为不恢复/显示空)。
+ * 工具碎片会话([[isUtilityFragment]])恒跳过——见其文档(2026-12-02)。
  *
  * `excludeSessionIds`:要跳过的会话 id(默认恢复多 tab 时,先恢复的 tab 已认领最近一条,
  * 后恢复的取次近,避免两条 claude 进程挂同一 session 互相分支)。
@@ -212,7 +239,10 @@ export function mostRecentSessionInCwd(
   const key = normalizeCwdForCompare(cwd);
   if (!key) return null;
   const same = items.filter(
-    (it) => normalizeCwdForCompare(it.cwd) === key && !excludeSessionIds?.has(it.sessionId),
+    (it) =>
+      normalizeCwdForCompare(it.cwd) === key &&
+      !excludeSessionIds?.has(it.sessionId) &&
+      !isUtilityFragment(it),
   );
   if (same.length === 0) return null;
   same.sort((a, b) => (b.lastAt ?? "").localeCompare(a.lastAt ?? ""));

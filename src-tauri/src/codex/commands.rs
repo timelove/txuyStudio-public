@@ -65,6 +65,7 @@ pub async fn send_codex_message(
     tab_id: String,
     cwd: Option<String>,
     prompt: String,
+    attachments: Option<Vec<crate::claude::commands::AttachmentInput>>,
     sandbox: Option<String>,
     permission: Option<String>,
     model: Option<String>,
@@ -270,25 +271,44 @@ pub async fn send_codex_message(
             thread_start_rpc(&app, &project_id, &tab_id, start_params.clone(), &cwd_json).await
         };
         // resume 整体失败(典型:跨供应商 resume 被拒「This chat uses custom, but your
-        // current provider is txuy-…」,rollout 损坏等):不把 tab 打死,回退开新 thread,
-        // 原错误以 ⚠ 提示进对话流(上下文丢失对用户可见,错误文案自带可行动指引)。
+        // current provider is txuy-…」,rollout 损坏等):不把 tab 打死,回退开新 thread。
+        // ⚠ notice **事后如实**(2026-11-26 修:此前在 fallback 执行前乐观发「已自动开新
+        // 会话」,start 失败时谎言留在流里,真错误只缩在前端状态行小字——用户实测「说开了
+        // 新会话但没开」):fallback 成功才说「已开」,失败把真实原因也发进对话流。
         let thread = match thread {
             Ok(v) => v,
             Err(resume_err) if want_resume => {
                 log::warn!(
                     "send_codex_message: thread/resume failed ({resume_err}), fallback to thread/start (new thread)"
                 );
-                emit_error_notice(
-                    &app,
-                    &project_id,
-                    &tab_id,
-                    &format!("原会话无法续接({resume_err}),已自动开新会话继续。"),
-                );
-                thread_start_rpc(&app, &project_id, &tab_id, start_params.clone(), &cwd_json)
-                    .await
-                    .map_err(|e| {
-                        format!("thread/resume failed ({resume_err}); fallback thread/start also failed: {e}")
-                    })?
+                match thread_start_rpc(&app, &project_id, &tab_id, start_params.clone(), &cwd_json).await {
+                    Ok(v) => {
+                        // 静默降级(2026-12-02 用户反馈:手动刷新会话时的降级提示是噪音
+                        // ——provider 代际变化是常态,自动开新会话本就是预期行为,不弹
+                        // 错误卡;降级细节进日志即可)。
+                        log::info!(
+                            "send_codex_message: resume failed, silently started new thread ({}): {}",
+                            project_id,
+                            err_brief(&resume_err)
+                        );
+                        v
+                    }
+                    Err(start_err) => {
+                        emit_error_notice(
+                            &app,
+                            &project_id,
+                            &tab_id,
+                            &format!(
+                                "原会话无法续接({}),自动开新会话也失败({})——请检查供应商配置或手动新开会话。",
+                                err_brief(&resume_err),
+                                err_brief(&start_err)
+                            ),
+                        );
+                        return Err(format!(
+                            "thread/resume failed ({resume_err}); fallback thread/start also failed: {start_err}"
+                        ));
+                    }
+                }
             }
             Err(e) => return Err(format!("thread/start failed: {e}")),
         };
@@ -307,6 +327,35 @@ pub async fn send_codex_message(
             },
         );
         id
+    };
+
+    // 6.5) 附件预处理(2026-11-26 用户:「文件选取+拖拽,限制 3 个」):非图片 `[附件] path`
+    //      追加进 prompt 文本(CLI 自己 Read);图片攒 localImage input 项(0.166 schema 实证
+    //      UserInput {type:"localImage", path} 本地路径直传,免 base64)。turn/start 与裸参数
+    //      重试两处共用(裸重试从 turn_params 取 input)。上限 3(与前端同口径,防御性再截)。
+    let image_paths: Vec<String> = attachments
+        .iter()
+        .flat_map(|v| v.iter())
+        .take(crate::claude::commands::ATTACHMENTS_MAX)
+        .filter(|a| a.is_image)
+        .map(|a| a.path.clone())
+        .collect();
+    let mut prompt = prompt;
+    for a in attachments.iter().flat_map(|v| v.iter()).take(crate::claude::commands::ATTACHMENTS_MAX) {
+        if !a.is_image {
+            prompt.push_str(&format!("\n[附件] {}", a.path));
+        }
+    }
+    // input 数组:text + localImage(纯图无文本不发空 text——TextUserInput.text 必填,
+    // 空串语义不明;至少有一项不会空数组)。
+    let input_items: Vec<Value> = if prompt.trim().is_empty() && !image_paths.is_empty() {
+        image_paths.iter().map(|p| json!({ "type": "localImage", "path": p })).collect()
+    } else {
+        let mut v = vec![json!({ "type": "text", "text": prompt })];
+        for p in &image_paths {
+            v.push(json!({ "type": "localImage", "path": p }));
+        }
+        v
     };
 
     // 7) turn/start(input + per-turn override;响应即回,轮中流式事件由读循环 emit)。
@@ -329,7 +378,7 @@ pub async fn send_codex_message(
     };
     let mut turn_params = json!({
         "threadId": thread_id,
-        "input": [{ "type": "text", "text": prompt }],
+        "input": input_items,
         "sandboxPolicy": sandbox_policy,
         "approvalPolicy": approval,
     });
@@ -359,7 +408,7 @@ pub async fn send_codex_message(
         Err(e1) => {
             // 旧版 server 不认 per-turn 字段 → 裸参数重试(轮必发,失败才上抛)。
             log::warn!("send_codex_message: turn/start with overrides failed ({e1}), retry bare");
-            let bare = json!({ "threadId": thread_id, "input": [{ "type": "text", "text": prompt }] });
+            let bare = json!({ "threadId": thread_id, "input": turn_params["input"].clone() });
             match rpc_request(&app, &project_id, &tab_id, "turn/start", bare).await {
                 Ok(v) => v,
                 Err(e2) => {
@@ -371,19 +420,27 @@ pub async fn send_codex_message(
                         log::warn!(
                             "send_codex_message: live thread not found in app-server, self-healing via thread/start ({e1}; {e2})"
                         );
-                        emit_error_notice(
-                            &app,
-                            &project_id,
-                            &tab_id,
-                            "原会话在当前进程中丢失(thread not found),已自动开新会话重发本轮消息。",
-                        );
+                        // notice 事后如实(同 resume fallback 修法):开新会话+重发都成功才报喜,
+                        // 任一步失败把真实原因发进对话流再上抛。
                         let cwd_json = cwd_v.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
                         let start_params = build_start_params(&cwd_json, &approval, &sandbox_str, model.as_deref());
-                        let thread = thread_start_rpc(&app, &project_id, &tab_id, start_params, &cwd_json)
-                            .await
-                            .map_err(|e| {
-                                format!("turn/start failed ({e1}; {e2}); self-heal thread/start also failed: {e}")
-                            })?;
+                        let thread = match thread_start_rpc(&app, &project_id, &tab_id, start_params, &cwd_json).await {
+                            Ok(v) => v,
+                            Err(e) => {
+                                emit_error_notice(
+                                    &app,
+                                    &project_id,
+                                    &tab_id,
+                                    &format!(
+                                        "原会话在当前进程中丢失(thread not found),自动开新会话也失败({})——请手动新开会话。",
+                                        err_brief(&e)
+                                    ),
+                                );
+                                return Err(format!(
+                                    "turn/start failed ({e1}; {e2}); self-heal thread/start also failed: {e}"
+                                ));
+                            }
+                        };
                         let new_id = thread
                             .pointer("/thread/id")
                             .and_then(Value::as_str)
@@ -399,9 +456,29 @@ pub async fn send_codex_message(
                             },
                         );
                         turn_params["threadId"] = json!(new_id);
-                        rpc_request(&app, &project_id, &tab_id, "turn/start", turn_params)
-                            .await
-                            .map_err(|e| format!("turn/start after self-heal failed: {e}"))?
+                        match rpc_request(&app, &project_id, &tab_id, "turn/start", turn_params).await {
+                            Ok(v) => {
+                                emit_error_notice(
+                                    &app,
+                                    &project_id,
+                                    &tab_id,
+                                    "原会话在当前进程中丢失(thread not found),已自动开新会话重发本轮消息。",
+                                );
+                                v
+                            }
+                            Err(e) => {
+                                emit_error_notice(
+                                    &app,
+                                    &project_id,
+                                    &tab_id,
+                                    &format!(
+                                        "原会话在当前进程中丢失(thread not found),已开新会话,但本轮消息重发失败({})——请重发。",
+                                        err_brief(&e)
+                                    ),
+                                );
+                                return Err(format!("turn/start after self-heal failed: {e}"));
+                            }
+                        }
                     } else {
                         return Err(format!("turn/start failed: {e1}; bare retry also failed: {e2}"));
                     }
@@ -432,6 +509,17 @@ pub async fn send_codex_message(
     }
 
     Ok(())
+}
+
+/// 错误摘要供 ⚠ notice 展示:两段合并错误(`{e1}; bare retry also failed: {e2}`)取首段
+/// (裸重试错误与原始同源,重复无信息量),按字符截 200 保可读;完整错误仍原样上抛日志。
+fn err_brief(err: &str) -> String {
+    let first = err.split("; bare retry also failed").next().unwrap_or(err).trim();
+    let mut out: String = first.chars().take(200).collect();
+    if first.chars().count() > 200 {
+        out.push('…');
+    }
+    out
 }
 
 /// thread/start 全参数(v2 schema:cwd/approvalPolicy/sandbox 字符串 + 可选 model;**无
@@ -1153,24 +1241,13 @@ pub(super) fn set_session_status(
 /// kill 整个 codex 进程树并收尸。与 `claude/commands.rs::kill_child_tree` 同实现:
 /// Windows 上 codex 经 `cmd.exe /c codex.cmd` 包装,`child.kill()` 只杀 cmd.exe 不杀 shim
 /// 内部的 node 孙子进程,用 `taskkill /F /T /PID` 杀整棵树;taskkill 不可用回退 child.kill;
-/// 非 Windows 直接 kill。末尾 wait() 收尸防僵尸。
+/// 非 Windows 直接 kill。收尸走有界等待(同 claude 侧,2026-12-02 整机死挂 ×2 修复:
+/// 安全引擎内核过滤卡死进程时退出链不再无限阻塞)。
 pub(super) fn kill_child_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
         let pid = child.id();
-        let killed = match command_no_window("taskkill.exe")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            Ok(_) => true,
-            Err(e) => {
-                log::warn!("kill_child_tree: taskkill failed for pid {pid}, fallback to child.kill: {e}");
-                false
-            }
-        };
+        let killed = taskkill_tree_bounded(pid);
         if !killed {
             let _ = child.kill();
         }
@@ -1179,6 +1256,58 @@ pub(super) fn kill_child_tree(child: &mut std::process::Child) {
     {
         let _ = child.kill();
     }
-    let _ = child.wait();
+    wait_bounded(child, "codex kill_child_tree");
+}
+
+/// 有界 taskkill / 收尸(与 `claude/commands.rs` 同实现同上限,注释见彼处):
+/// spawn + try_wait 轮询替代 .status() / wait() 无限等。
+const TASKKILL_WAIT_MS: u64 = 5_000;
+const REAP_WAIT_MS: u64 = 3_000;
+
+pub(super) fn taskkill_tree_bounded(pid: u32) -> bool {
+    match command_no_window("taskkill.exe")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut tk) => {
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(TASKKILL_WAIT_MS);
+            loop {
+                match tk.try_wait() {
+                    Ok(Some(_)) => return true,
+                    Ok(None) if std::time::Instant::now() >= deadline => {
+                        log::warn!("kill_child_tree: taskkill stalled (>5s) for pid {pid}, abandoning taskkill");
+                        let _ = tk.kill();
+                        return false;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                    Err(_) => return false,
+                }
+            }
+        }
+        Err(e) => {
+            log::warn!("kill_child_tree: taskkill spawn failed for pid {pid}: {e}");
+            false
+        }
+    }
+}
+
+pub(super) fn wait_bounded(child: &mut std::process::Child, tag: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(REAP_WAIT_MS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let pid = child.id();
+                log::warn!("{tag}: child pid {pid} unreapable (>3s), leaking it");
+                return;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => return,
+        }
+    }
 }
 

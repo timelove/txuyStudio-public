@@ -6,6 +6,7 @@ import type { ProjectRecord } from "../domain/appState";
 import type { PinnedLayout } from "../domain/pinnedLayout";
 import { MAX_PINNED_PROJECTS } from "../domain/pinnedLayout";
 import { projectAccentColor } from "../domain/projects";
+import { IdeOpenItems } from "./IdeOpenItems";
 import { Button } from "./ui/Button";
 import { Popover, PopoverContent, PopoverTrigger } from "./ui/Popover";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from "./ui/ContextMenu";
@@ -154,9 +155,46 @@ export function ProjectTabs({ projects, activeProjectId, pinnedProjectIds, onSel
                       return (
                         <span key={p.id} className="flex shrink-0 items-center gap-[4px]">
                           {i > 0 && <span aria-hidden className="shrink-0 text-[var(--mx-muted)] opacity-60">|</span>}
-                          <span className="whitespace-nowrap" style={isActive ? { color } : undefined}>
-                            {p.name}
-                          </span>
+                          {/* 每项目独立右键菜单(2026-11-27 用户:「顶部 tab 右键只会打开当前
+                              聚焦的项目」):外层合并块菜单恒作用于 active,钉住项并排显示时
+                              右键谁就该操作谁——name span 嵌套 ContextMenu(Radix 嵌套内层
+                              先 preventDefault,外层 defaultPrevented 跳过),菜单与下拉每项
+                              右键同构作用于 p;左键不受影响(button 点击仍开下拉)。 */}
+                          <ContextMenu>
+                            <ContextMenuTrigger asChild>
+                              <span className="whitespace-nowrap" style={isActive ? { color } : undefined}>
+                                {p.name}
+                              </span>
+                            </ContextMenuTrigger>
+                            <ContextMenuContent>
+                              <ContextMenuItem onSelect={() => openInExplorer(p.rootPath)}>
+                                {t("project.openFolder")}
+                              </ContextMenuItem>
+                              <IdeOpenItems path={p.rootPath} />
+                              {onTogglePin && (
+                                <ContextMenuItem onSelect={() => onTogglePin(p.id)}>
+                                  {pinnedProjectIds.includes(p.id) ? t("project.unpin") : t("project.pin")}
+                                </ContextMenuItem>
+                              )}
+                              {onDetachProject && (
+                                <ContextMenuItem onSelect={() => onDetachProject(p.id)}>
+                                  {detachedProjectIds?.has(p.id) ? t("project.focusDetached") : t("project.detach")}
+                                </ContextMenuItem>
+                              )}
+                              {onCloseProject && (
+                                <ContextMenuItem
+                                  variant="danger"
+                                  onSelect={() => {
+                                    if (window.confirm(t("project.deleteConfirm", { name: p.name }))) {
+                                      onCloseProject(p.id);
+                                    }
+                                  }}
+                                >
+                                  {t("project.delete")}
+                                </ContextMenuItem>
+                              )}
+                            </ContextMenuContent>
+                          </ContextMenu>
                         </span>
                       );
                     })}
@@ -181,6 +219,7 @@ export function ProjectTabs({ projects, activeProjectId, pinnedProjectIds, onSel
               <ContextMenuItem onSelect={() => openInExplorer(activeProject.rootPath)}>
                 {t("project.openFolder")}
               </ContextMenuItem>
+              <IdeOpenItems path={activeProject.rootPath} />
               {onTogglePin && (
                 <ContextMenuItem
                   onSelect={() => onTogglePin(activeProject.id)}
@@ -257,6 +296,7 @@ export function ProjectTabs({ projects, activeProjectId, pinnedProjectIds, onSel
                       <ContextMenuItem onSelect={() => openInExplorer(p.rootPath)}>
                         {t("project.openFolder")}
                       </ContextMenuItem>
+                      <IdeOpenItems path={p.rootPath} />
                       {onTogglePin && (
                         <ContextMenuItem onSelect={() => onTogglePin(p.id)}>
                           {pinnedProjectIds.includes(p.id) ? t("project.unpin") : t("project.pin")}

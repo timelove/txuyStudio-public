@@ -550,7 +550,7 @@ pub async fn reveal_in_folder(path: String, cwd: Option<String>) -> Result<(), S
 /// 继承控制台，本标志无副作用。与 `pty::commands::command_no_window` 同实现（保持最小 diff，
 /// 不跨模块引依赖；M6 统一工具层时再合并）。
 #[cfg(windows)]
-fn command_no_window(program: &str) -> std::process::Command {
+pub(crate) fn command_no_window(program: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(program);
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -559,7 +559,7 @@ fn command_no_window(program: &str) -> std::process::Command {
 }
 
 #[cfg(not(windows))]
-fn command_no_window(program: &str) -> std::process::Command {
+pub(crate) fn command_no_window(program: &str) -> std::process::Command {
     std::process::Command::new(program)
 }
 

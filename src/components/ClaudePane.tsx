@@ -40,6 +40,8 @@ import {
   type ClaudeProvider,
 } from "../domain/claudeProviders";
 import { filterSlashCommands, parseSlashInput, type SlashCommandDef } from "../domain/slashCommands";
+import { isRetryableApiError } from "../domain/claudeRetry";
+import { getModelHealthEntry, healthTooltip, markModelHealthy, markModelUnhealthy } from "../domain/modelHealth";
 import {
   getToolConfig,
   deriveToolStatus,
@@ -65,7 +67,9 @@ import { ChatUserBubble } from "./chat/ChatUserBubble";
 import { MESSAGE_GAP_MS, TimeGapDivider, messageTimeMs } from "./chat/TimeGapDivider";
 import { Tabs, TabsList, TabsTrigger } from "./ui/Tabs";
 import { splitStableTail, useThrottledValue } from "../domain/streamingMarkdown";
-import { useConductorAutoGhosts, useConductorRepeatBadge, useConductorVerdicts } from "../domain/conductor";
+import { useConductorAutoGhosts, useConductorRepeatBadge, useConductorVerdicts, useIncubator } from "../domain/conductor";
+import { attachmentThumbUrl, usePaneAttachments } from "../domain/paneAttachments";
+import { lookupQuestionHabit, recordQuestionHabit } from "../domain/questionHabit";
 import { useCliUpdateHint } from "../domain/cliUpdate";
 import { SessionCwdContext } from "../domain/sessionCwd";
 import { PathAwareText } from "./PathAwareText";
@@ -131,6 +135,8 @@ const EFFORT_LEVELS: { value: string; label: string }[] = [
 
 type ClaudePaneProps = {
   paneId: string;
+  /** 所属项目 id(孵化条目定位:targets = (projectId, activeTabId))。 */
+  projectId: string;
   sessions: WorkspaceSession[];
   activeTabId: string;
   /** 取该 pane 内某 tab 的 ClaudeTransport(池化,tab 生命周期内稳定)。 */
@@ -445,6 +451,7 @@ function QuickResumeLast({
 export function ClaudePane(props: ClaudePaneProps) {
   const {
     paneId,
+    projectId,
     sessions,
     activeTabId,
     getClaudeTransport,
@@ -462,11 +469,14 @@ export function ClaudePane(props: ClaudePaneProps) {
     className,
   } = props;
   const { t, i18n } = useTranslation();
-  const { fontSize, showPromptBanner } = useSettings();
+  const { fontSize, showPromptBanner, autoAnswerQuestion, autoAnswerDelaySec } = useSettings();
   /** 输入框底部状态栏字号:随全局 fontSize 缩放(14→10,与原 text-[10px] 一致)。 */
   const statusFontPx = statusFontSize(fontSize);
   // 驿站循环徽标:该 tab 被驿站定时投递时在输入区上方亮「停止循环」chip(按活动 tab 匹配)。
   const repeatBadge = useConductorRepeatBadge(activeTabId);
+  // pane 孵化器(2026-11-26):输入框一键排队消息,等会话空闲自动补投(不打断正在跑的轮次);
+  // 提示行显示排队条数,Popover 内逐条取消。
+  const incubator = useIncubator(projectId, activeTabId);
   // CLI 新版本提示(6h 节流,check_cli_update 本机 --version 对比 npm 最新版)。
   const cliUpdate = useCliUpdateHint("claude");
   // 指挥台代批判定级(P2b):confirm/deny 转人的审批卡按级强警示(deny 红边高危标)。
@@ -603,6 +613,9 @@ export function ClaudePane(props: ClaudePaneProps) {
   /** pane 内容区宽度 ≥ 阈值(对话区仍留 ~700px 可读 + 侧栏 248px)。 */
   const [paneWide, setPaneWide] = useState(false);
   const paneBoxRef = useRef<HTMLElement | null>(null);
+  // 输入框附件(2026-11-26):📎 选取 + 拖拽进 pane(≤3;图片缩略图,非图片文件名 chip)。
+  // 拖拽命中判定按 pane 根矩形(paneBoxRef),多 pane 并排各自判定互不抢。
+  const attach = usePaneAttachments(paneBoxRef);
   useEffect(() => {
     const el = paneBoxRef.current;
     if (!el) return;
@@ -616,6 +629,37 @@ export function ClaudePane(props: ClaudePaneProps) {
   /** API 重试用尽 toast:重试序列从有(retry≠null)变无(null)且最终 status=error 时弹一次。
    *  边沿检测(不常驻):避免 error 期间一直浮着;一次提示即 self-clear。 */
   const [retryFailedMsg, setRetryFailedMsg] = useState<string | null>(null);
+  /** /note 随记结果 toast(成功带 git 上下文摘要;失败 danger)。5s 自消。 */
+  const [noteToast, setNoteToast] = useState<{ msg: string; ok: boolean } | null>(null);
+  useEffect(() => {
+    if (!noteToast) return;
+    const id = setTimeout(() => setNoteToast(null), 5000);
+    return () => clearTimeout(id);
+  }, [noteToast]);
+  /** 存随记(/note slash 与输入框 📝 快捷钮共用,2026-12-07 提取):后端自动采集 git
+   * 分支+最近提交;返回是否成功(成功方清输入框,失败保字)。 */
+  const saveNote = useCallback(
+    async (text: string, source: string): Promise<boolean> => {
+      if (!text.trim()) {
+        setNoteToast({ msg: t("claudepane.noteEmpty"), ok: false });
+        return false;
+      }
+      try {
+        const note = await invoke<{ gitBranch: string | null; gitCommit: string | null }>("add_project_note", {
+          projectId,
+          text,
+          source,
+        });
+        const ctx = [note.gitBranch, note.gitCommit].filter(Boolean).join(" · ");
+        setNoteToast({ msg: t("claudepane.noteSaved", { ctx: ctx || "无 git 上下文" }), ok: true });
+        return true;
+      } catch (e) {
+        setNoteToast({ msg: `随记失败: ${e}`, ok: false });
+        return false;
+      }
+    },
+    [projectId, t],
+  );
   const prevRetryRef = useRef<{ attempt: number; maxAttempts: number } | null>(null);
   useEffect(() => {
     const cur = state?.retry ?? null;
@@ -639,6 +683,24 @@ export function ClaudePane(props: ClaudePaneProps) {
     const id = setTimeout(() => setRetryFailedMsg(null), 5000);
     return () => clearTimeout(id);
   }, [retryFailedMsg]);
+
+  /** 模型健康登记(2026-12-07 用户需求):轮次最终 error 且属可重试类(5xx/429/overloaded
+   *  = 服务端/网关问题,如「503 当前模型暂无可用节点…临时保护中」)→ 当前模型置灰+悬浮
+   *  说明(选择器条目);成功完成一轮 → 自动清除。重试期间不标(status=running 覆写,5 次
+   *  退避内可能自愈,避免闪灰);权限/配额/输入类不标(配置问题,置灰误导)。
+   *  标记模型只取「正在跑的」state.meta.model(init 回填真值;空=未回填,宁可不标)——
+   *  注:此处不用 activeModelName(env 合成真源,声明在本 effect 之后,TDZ)。 */
+  useEffect(() => {
+    if (!state) return;
+    const m = (state.meta?.model ?? "").trim();
+    if (!m) return;
+    if (state.status === "error") {
+      const err = state.lastResult?.error?.trim();
+      if (err && isRetryableApiError(err)) markModelUnhealthy(m, err);
+    } else if (state.status === "done") {
+      markModelHealthy(m);
+    }
+  }, [state?.status, state?.lastResult?.error, state?.meta?.model]);
 
   // compact 失败 toast:transport state 的 compactError 常驻(直至下次 compact 覆盖),
   // UI 层 dismissed 镜像——compactError 变化(新错误)时重置重新弹,8s 自动消失 + ✕ 手动关。
@@ -808,36 +870,60 @@ export function ClaudePane(props: ClaudePaneProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTabId, probeDone, claudeMissing, focused]);
 
-  // 自动恢复到最近会话:tab 首次出现 terminated(spawn/resume 失败,或进程 eof)时,主动拉项目
-  // 最近一条历史会话调 transport.resumeSession 重拉起 -- 给用户「打开即接着上次聊」的体验,而非
-  // 显示「已终止」等用户手动点 ↻。切 tab 回来 transport 已 start(无 terminated)不触发。
-  // 防重入:每个 activeTabId 只恢复一次(autoResumeDoneRef),恢复中也跳过(resumingRef)。
-  const autoResumeDoneRef = useRef<Set<string>>(new Set());
-  const resumingRef = useRef(false);
+  // 「继续之前的任务」询问卡(2026-12-07 用户需求,替代原先两路静默自动续接):
+  // ① 首启空会话(init 已握手回填 claudeSessionId、消息流为空)→ 拉 cwd 最近历史出卡;
+  // ② terminatedReason 非 eof/interrupted(spawn/resume 失败、进程退出)→ 同款卡
+  //    (「报错停止也要给快捷选项」)。
+  // 点「继续」= transport.resumeSession(kill+--resume+历史回填);点「新会话」=收卡。
+  // 每 tab 只问一次;eof 闪断仍走 transport 层 60s 窗口自动续接(无感兜底不弹卡);
+  // interrupted 是用户主动停止,不出卡。AppShell 的 autoResumeLatest 静默通道已撤
+  //(hydrate tab 也走本询问卡;codex 侧暂保留自动,后续同构)。
+  const [continuePrompt, setContinuePrompt] = useState<{
+    sessionId: string;
+    title: string | null;
+    lastAt: string | null;
+    messageCount: number;
+  } | null>(null);
+  const continueAskedRef = useRef<Set<string>>(new Set());
+  const continueFetchingRef = useRef(false);
   useEffect(() => {
     if (!activeTabId || !probeDone || claudeMissing) return;
+    if (continueAskedRef.current.has(activeTabId) || continueFetchingRef.current) return;
+    if (continuePrompt) return; // 已有卡(等用户决策),不重复拉。
     const reason = state?.terminatedReason;
-    if (!reason) return;
-    // interrupted(用户主动中断)不算失败,不自动恢复;仅 eof/spawn failed 等真异常触发。
-    // (claudeStream 对 interrupted 已置 terminatedReason=null,此处 reason 实际只可能是 eof/spawn failed。)
-    if (autoResumeDoneRef.current.has(activeTabId)) return;
-    if (resumingRef.current) return;
+    if (reason === "eof" || reason === "interrupted") return;
+    // 时机①:空会话已握手(init 回填了新 session id);时机②:任何非主动终止。
+    const freshEmpty =
+      !reason &&
+      !!state?.meta?.claudeSessionId &&
+      (state?.messages?.length ?? 0) === 0 &&
+      (state?.status === "idle" || state?.status === "done");
+    if (!reason && !freshEmpty) return;
     const cwd = sessions.find((s) => s.id === activeTabId)?.cwd;
     if (!cwd) return;
-    autoResumeDoneRef.current.add(activeTabId);
-    resumingRef.current = true;
-    console.log("[ClaudePane] auto-resume on terminated", { activeTabId, reason, cwd });
-    void fetchAiCliSessions(cwd, "claude").then((list) => {
-      // 只取当前工作空间(cwd)下的最近会话--跨项目不混(用户明确「当前工作空间下统一性」)。
-      // cwd 比较走 normalizeCwdForCompare(去 \\?\ 前缀 + 小写),容忍 jsonl 写入形态差异。
-      const top = mostRecentSessionInCwd(list, cwd);
-      if (top?.sessionId) {
-        getClaudeTransportRef.current(activeTabId)?.resumeSession(top.sessionId);
-      }
-      resumingRef.current = false;
-    });
+    continueAskedRef.current.add(activeTabId);
+    continueFetchingRef.current = true;
+    void fetchAiCliSessions(cwd, "claude")
+      .then((list) => {
+        // 排除本 tab 刚握手的新 session(fresh 空会话自身);cwd 匹配跨项目不混
+        //(normalizeCwdForCompare 容忍 jsonl 写入形态差异)。
+        const exclude = new Set(state?.meta?.claudeSessionId ? [state.meta.claudeSessionId] : []);
+        const top = mostRecentSessionInCwd(list, cwd, exclude);
+        if (top?.sessionId) {
+          setContinuePrompt({
+            sessionId: top.sessionId,
+            title: top.title,
+            lastAt: top.lastAt,
+            messageCount: top.messageCount,
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        continueFetchingRef.current = false;
+      });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state?.terminatedReason, activeTabId, probeDone, claudeMissing]);
+  }, [state?.terminatedReason, state?.meta?.claudeSessionId, state?.messages?.length, state?.status, activeTabId, probeDone, claudeMissing]);
 
   // 订阅活动 tab 的 `!` 命令 transport(独立于 claude 流,切 tab 各自回放)。
   useEffect(() => {
@@ -1120,6 +1206,19 @@ export function ClaudePane(props: ClaudePaneProps) {
       },
     },
     { name: "/model", labelKey: "claudepane.cmdModel", group: "session", kind: "direct", glyph: "✳", run: () => setMenuMode("model") },
+    {
+      // 项目随记(2026-12-07):速记想法/设计,后端自动采集 git 分支+最近提交,存
+      // state.json 项目记录;指挥台随记区可查全部。空参提示。
+      name: "/note",
+      labelKey: "claudepane.cmdNote",
+      group: "session",
+      kind: "direct",
+      glyph: "✎",
+      takesArg: true,
+      run: (arg) => {
+        void saveNote(arg, "composer-slash");
+      },
+    },
     { name: "/effort", labelKey: "claudepane.cmdEffort", group: "session", kind: "direct", glyph: "≈", run: () => setMenuMode("effort") },
     { name: "/config", labelKey: "claudepane.toolsConfig", group: "session", kind: "direct", glyph: "⚙", run: () => window.dispatchEvent(new CustomEvent("mx-open-settings", {})) },
     { name: "/cost", labelKey: "claudepane.toolsCost", group: "session", kind: "direct", glyph: "◷", run: () => setCostOpen(true) },
@@ -1495,7 +1594,9 @@ export function ClaudePane(props: ClaudePaneProps) {
 
   const handleSend = useCallback(async () => {
     const text = input.trim();
-    if (!text) return;
+    // 空文本 + 无附件 = 无事可发;纯附件(零文字)允许发送(图片自带语义)。
+    const outgoing = attach.attachments.length ? attach.attachments : undefined;
+    if (!text && !outgoing) return;
     // 记入输入历史(去重后置末,限 100 条),重置浏览位置。
     setHistory((h) => {
       const filtered = h.filter((x) => x !== text);
@@ -1545,12 +1646,14 @@ export function ClaudePane(props: ClaudePaneProps) {
       await transport.interrupt();
     }
     setInput("");
+    // 附件随本轮发出即清(重试链不重放附件——CLI 收到即消费,重放会重复投图)。
+    attach.clear();
     // 发送前立即贴底:用户手动发消息后若已上滚看历史,此时仍强制滚到底,
     // 避免用户消息插入后还留在原视口(optimistic 插入 + transport.send 异步,时序抖动),
     // 也与 stickRef 在 send 后已为 true 的 useLayoutEffect 行为一致。
     scrollToBottom();
-    void transport.send(text);
-  }, [activeTabId, input, busy, shellRunning, scrollToBottom, runSlash]);
+    void transport.send(text, { attachments: outgoing });
+  }, [activeTabId, input, busy, shellRunning, scrollToBottom, runSlash, attach]);
 
   // AskUserQuestion 问题卡点选项直答(2026-11-25):点击选项 = 把 label 作为消息发出,与用户
   // 手动打字回复完全同一条链(busy 先中断再发,--resume 续接上下文),零新协议。经 busyRef
@@ -1567,6 +1670,56 @@ export function ClaudePane(props: ClaudePaneProps) {
     },
     [activeTabId, scrollToBottom],
   );
+
+  // 手点回复包装(2026-11-26 习惯记忆):人点选项 → 记录「该问题 → 所点 label」供自动代选
+  // 沿用(仅人点记录,timer 代选直调 answerQuestion 不记录,防自我强化);text 形态提问
+  // (无结构化选项)不记录。UI 侧仍传 answerQuestionManual,timer 保持 answerQuestion。
+  const answerQuestionManual = useCallback(
+    (text: string) => {
+      const q = pendingQuestionRef.current;
+      if (q?.source === "tool") recordQuestionHabit(q.question, text);
+      void answerQuestion(text);
+    },
+    [answerQuestion],
+  );
+
+  // —— AI 提问自动选择(2026-11-26 用户:「非批准工具调用的选择选项没做自动选,加开关,
+  // 根据阈值做自动选择」)——与代批宽限同哲学:先亮倒计时把决定送到面前,到点才代行。
+  // 仅结构化提问(source="tool" 有选项;文本启发式提问无选项结构,不代选);活动 tab 语义
+  // (pendingQuestion 只反映当前活动 tab 的流状态,看不见的问题不代答——指挥台？徽标负责
+  // 把人引过来)。用户手点 = 新轮翻页 pendingQuestion 轮次水位清除,timer 到点校验 qid
+  // 失配自然作废,无双发;开关/秒数调整重挂 timer(倒计时重算,可接受)。
+  const pendingQ = state?.pendingQuestion ?? null;
+  const pendingQuestionRef = useRef(pendingQ);
+  pendingQuestionRef.current = pendingQ;
+  const [questionAuto, setQuestionAuto] = useState<{
+    qid: string;
+    label: string;
+    deadline: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!autoAnswerQuestion || !pendingQ || pendingQ.source !== "tool" || pendingQ.options.length === 0) {
+      setQuestionAuto(null);
+      return;
+    }
+    const label = pickAutoAnswerLabel(pendingQ.options, pendingQ.question);
+    const deadline = Date.now() + autoAnswerDelaySec * 1000;
+    setQuestionAuto({ qid: pendingQ.id, label, deadline });
+    const timer = window.setTimeout(() => {
+      // 到点校验:同一问题仍挂起(用户未答、轮次未翻)才代发——与手点完全同链。
+      const cur = pendingQuestionRef.current;
+      if (cur?.id === pendingQ.id && cur.source === "tool") {
+        setQuestionAuto(null);
+        void answerQuestion(label);
+      }
+    }, autoAnswerDelaySec * 1000);
+    return () => window.clearTimeout(timer);
+    // pendingQ 引用在流 state 内稳定(置位/清除才换),id/source/options 精确到变化才重挂。
+  }, [pendingQ?.id, pendingQ?.source, pendingQ?.options, autoAnswerQuestion, autoAnswerDelaySec, answerQuestion]);
+  /** 传给问题卡的倒计时数据:仅当前挂起的问题(qid 匹配 active)非 null,其余恒 null
+   *  (引用恒定,MessageRow memo 不被击穿)。 */
+  const activeQuestionAuto =
+    questionAuto && pendingQ && questionAuto.qid === pendingQ.id ? questionAuto : null;
 
   // C6 重新发送:user 消息 ↻ 重跑同一轮。busy 时**先 await interrupt 再 send**(与 handleSend
   // 同语义:后端 busy 会拒新轮,不 await 会竞速丢消息);经 busyRef 读 busy(不进 deps——
@@ -1643,7 +1796,7 @@ export function ClaudePane(props: ClaudePaneProps) {
   // (compact 进行中发送会打断压缩 + 状态错乱;state.compactRunning 由 compact_status 事件驱动)。
   const compactRunning = state?.compactRunning ?? false;
   // shellRunning 已提前派生(见 handleSend 前);canSend 与 Enter 守卫共用。
-  const canSend = !!input.trim() && !claudeMissing && !compactRunning && !shellRunning;
+  const canSend = (!!input.trim() || attach.attachments.length > 0) && !claudeMissing && !compactRunning && !shellRunning;
 
   // —— 权限模式(permission-mode):状态栏显示 + 切换 + Shift+Tab 循环。mode 跟 transport(per tab)——
   const [mode, setModeState] = useState<string>(() => getClaudeTransport(activeTabId).getMode());
@@ -1968,10 +2121,13 @@ export function ClaudePane(props: ClaudePaneProps) {
     const fromEnv = (currentEnv?.ANTHROPIC_MODEL ?? "").trim();
     return fromEnv || model || "";
   }, [tabProviderEnv, currentEnv, model]);
-  /** 分组下拉里的一行模型:点 → 确认弹窗 → switchProviderModel 整体切换。 */
+  /** 分组下拉里的一行模型:点 → 确认弹窗 → switchProviderModel 整体切换。
+   *  近期异常(503/节点保护类)的模型视觉置灰+悬浮说明;保留可点(强选=逃生门,
+   *  跑通一轮自动清除标记,modelHealth.ts 语义)。 */
   const renderProviderModelRow = useCallback(
     (g: { p: ClaudeProvider; active: boolean }, m: string) => {
       const active = g.active && m === activeModelName;
+      const bad = getModelHealthEntry(m);
       return (
         <button
           key={m}
@@ -1982,12 +2138,18 @@ export function ClaudePane(props: ClaudePaneProps) {
             setPendingProviderModel({ p: g.p, m });
           }}
           className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left transition-colors ${
+            bad ? "opacity-40 " : ""
+          }${
             active
               ? "bg-[var(--mx-selected-bg)] text-[var(--mx-text)]"
               : "text-[var(--mx-muted)] hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
           }`}
+          title={bad ? healthTooltip(bad) : m}
         >
           <span className="flex-1 truncate font-mono text-[11px] font-semibold" title={m}>{m}</span>
+          {bad && (
+            <span className="shrink-0 text-[10px] text-[var(--mx-warning-bright)]" aria-hidden>⚠</span>
+          )}
           {active && (
             <svg className="h-3 w-3 shrink-0 text-[var(--mx-accent)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" aria-hidden>
               <path d="M5 13l4 4L19 7" />
@@ -2276,7 +2438,7 @@ export function ClaudePane(props: ClaudePaneProps) {
   return (
     <article
       ref={paneBoxRef}
-      className={`grid h-full min-h-0 min-w-0 grid-rows-[length:var(--mx-paneheader-h)_1fr] overflow-hidden bg-[var(--mx-editor-bg)] ${className ?? ""}`}
+      className={`grid h-full min-h-0 min-w-0 grid-rows-[length:var(--mx-paneheader-h)_1fr] overflow-hidden bg-[var(--mx-editor-bg)] ${attach.dragOver ? "outline-2 outline-[var(--mx-accent)] outline-offset-[-2px]" : ""} ${className ?? ""}`}
       onMouseDown={() => onFocusPane?.(paneId)}
     >
       {/* header:tab 条 + 右侧按钮组(+ 新 tab / ▥ 分屏 / × 关 pane),与 TerminalPane/SessionBrowserPane 同构。 */}
@@ -2540,8 +2702,9 @@ export function ClaudePane(props: ClaudePaneProps) {
                           onRejectTool={handleRejectTool}
                           onFeedback={handleFeedback}
                           onResend={resendText}
-                          onAnswerQuestion={answerQuestion}
+                          onAnswerQuestion={answerQuestionManual}
                           activeQuestionId={state?.pendingQuestion?.id ?? null}
+                          questionAuto={activeQuestionAuto}
                           approvalActiveId={activeApprovalId}
                           approvalActiveIdx={
                             activeApprovalId !== null &&
@@ -2565,6 +2728,48 @@ export function ClaudePane(props: ClaudePaneProps) {
                   </Fragment>
                 );
               })}
+              {/* 「继续之前的任务」询问卡:terminated(非主动)或空会话首启时出现;
+                  一旦用户开始对话(messages>0)且无终止原因即隐藏(不抢消息流)。 */}
+              {continuePrompt && (!!state?.terminatedReason || (state?.messages?.length ?? 0) === 0) && (
+                <div className="mx-chat-row my-2 flex select-none items-center gap-3 rounded-lg border border-dashed border-[var(--mx-border)] bg-[var(--mx-card-inner)] px-3.5 py-2.5">
+                  <span aria-hidden className="text-sm leading-none">🔁</span>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs text-[var(--mx-text)]">
+                      {state?.terminatedReason
+                        ? t("claudepane.continueAfterStopTitle")
+                        : t("claudepane.continuePrevTitle")}
+                    </div>
+                    <div
+                      className="mt-0.5 truncate text-[10px] text-[var(--mx-faint)]"
+                      title={continuePrompt.title ?? continuePrompt.sessionId}
+                    >
+                      {continuePrompt.title || continuePrompt.sessionId.slice(0, 16)}
+                      {continuePrompt.lastAt && ` · ${new Date(continuePrompt.lastAt).toLocaleString()}`}
+                      {` · ${continuePrompt.messageCount} 条消息`}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={() => {
+                      const id = continuePrompt.sessionId;
+                      setContinuePrompt(null);
+                      getClaudeTransportRef.current(activeTabId)?.resumeSession(id);
+                    }}
+                    className="shrink-0 rounded-md bg-[var(--mx-claude)] px-3 py-1 text-[11px] font-medium text-white transition-opacity hover:opacity-85"
+                  >
+                    {t("claudepane.continueGo")}
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={() => setContinuePrompt(null)}
+                    className="shrink-0 rounded-md border border-[var(--mx-border)] px-3 py-1 text-[11px] text-[var(--mx-muted)] transition-colors hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
+                  >
+                    {t("claudepane.continueNew")}
+                  </button>
+                </div>
+              )}
             </div>
             </SessionCwdContext.Provider>
           ) : (
@@ -2692,6 +2897,13 @@ export function ClaudePane(props: ClaudePaneProps) {
                 <span className="truncate">{t("claudepane.stalled")}</span>
               </div>
             )}
+            {/* 孵化排队徽标的兜底落点(2026-11-26 位置优化):非 busy 且无后台任务行可挂时,
+                右对齐独立小 pill(排队条目此态罕见——空闲即补投,仅投递失败回滚等窗口)。 */}
+            {!retrying && !busy && !compactRunning && bgCount === 0 && incubator.items.length > 0 && (
+              <div className="mb-1.5 flex justify-end">
+                <IncubatorBadge items={incubator.items} cancel={incubator.cancel} t={t} align="end" />
+              </div>
+            )}
             {(retrying || busy || compactRunning) && !hasPendingPlan && !hasPendingApproval && (
               <div
                 className={`mb-1.5 flex items-center gap-2 px-1 ${
@@ -2739,38 +2951,47 @@ export function ClaudePane(props: ClaudePaneProps) {
                     )}
                   </Popover>
                 )}
+                {/* 孵化排队徽标(2026-11-26 位置优化):状态行右侧小 pill(后台任务徽标旁),
+                    点开列表逐条取消——取代原全宽独立提示行。retrying 时状态行本身是告警态,
+                    排队信息仍显示(不冲突)。 */}
+                {!retrying && <IncubatorBadge items={incubator.items} cancel={incubator.cancel} t={t} align="end" />}
               </div>
             )}
             {/* 后台任务状态行:本轮已结束(非 busy/非等待确认)、可继续对话,但有 N 个后台任务在跑
                 (Bash run_in_background / 后台 subagent,`background_tasks_changed` 快照驱动)。
                 琥珀色与「执行中」青色区分;busy 时被上方状态行盖住,turn 结束后透出。
-                整行可点击 → 任务面板 Popover(主任务 + 后台任务列表 + 最近完成)。 */}
+                整行可点击 → 任务面板 Popover(主任务 + 后台任务列表 + 最近完成)。右侧挂孵化
+                排队徽标(2026-11-26 位置优化)。 */}
             {!retrying && !busy && !compactRunning && !hasPendingPlan && !hasPendingApproval && bgCount > 0 && (
-              <Popover open={menuMode === "tasks"} onOpenChange={(o) => setMenuMode(o ? "tasks" : null)}>
-                <PopoverTrigger asChild>
-                  <div
-                    className="mb-1.5 flex w-fit cursor-pointer items-center gap-2 rounded px-1 text-[11px] text-[var(--mx-warning)] transition-colors hover:bg-[var(--mx-border)]"
-                    onMouseDown={(e) => e.stopPropagation()}
-                  >
-                    <span aria-hidden className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--mx-warning)]" />
-                    <span>{t("claudepane.bgTasks", { n: bgCount })}</span>
-                    <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" aria-hidden>
-                      <path d="M6 15l6-6 6 6" />
-                    </svg>
-                  </div>
-                </PopoverTrigger>
-                {menuMode === "tasks" && (
-                  <PopoverContent
-                    side="top"
-                    align="start"
-                    sideOffset={4}
-                    onOpenAutoFocus={(e) => e.preventDefault()}
-                    className="mx-menu mx-scroll-pretty max-h-[70vh] w-[340px] max-w-[calc(100vw-2rem)] overflow-y-auto border border-[var(--mx-border)] bg-[var(--mx-surface)] p-1 shadow-xl"
-                  >
-                    <TaskListContent t={t} main={mainTask} bgTasks={state?.backgroundTasks ?? []} doneNotices={bgDoneNotices} onKillTask={handleKillBgTask} killIssuedIds={killIssuedIds} />
-                  </PopoverContent>
-                )}
-              </Popover>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <Popover open={menuMode === "tasks"} onOpenChange={(o) => setMenuMode(o ? "tasks" : null)}>
+                  <PopoverTrigger asChild>
+                    <div
+                      className="flex w-fit cursor-pointer items-center gap-2 rounded px-1 text-[11px] text-[var(--mx-warning)] transition-colors hover:bg-[var(--mx-border)]"
+                      onMouseDown={(e) => e.stopPropagation()}
+                    >
+                      <span aria-hidden className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--mx-warning)]" />
+                      <span>{t("claudepane.bgTasks", { n: bgCount })}</span>
+                      <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" aria-hidden>
+                        <path d="M6 15l6-6 6 6" />
+                      </svg>
+                    </div>
+                  </PopoverTrigger>
+                  {menuMode === "tasks" && (
+                    <PopoverContent
+                      side="top"
+                      align="start"
+                      sideOffset={4}
+                      onOpenAutoFocus={(e) => e.preventDefault()}
+                      className="mx-menu mx-scroll-pretty max-h-[70vh] w-[340px] max-w-[calc(100vw-2rem)] overflow-y-auto border border-[var(--mx-border)] bg-[var(--mx-surface)] p-1 shadow-xl"
+                    >
+                      <TaskListContent t={t} main={mainTask} bgTasks={state?.backgroundTasks ?? []} doneNotices={bgDoneNotices} onKillTask={handleKillBgTask} killIssuedIds={killIssuedIds} />
+                    </PopoverContent>
+                  )}
+                </Popover>
+                {/* 孵化排队徽标(2026-11-26 位置优化):本行右侧。 */}
+                <IncubatorBadge items={incubator.items} cancel={incubator.cancel} t={t} align="end" />
+              </div>
             )}
             {/* can_use_tool 审批坞:控制通道待批请求固定挂在输入框上方 —— 不依赖消息流渲染,
                 折叠/上翻滚动都丢不了卡(内联卡曾因此「没有选择框」,用户实测)。坞卡直接持
@@ -2934,7 +3155,49 @@ export function ClaudePane(props: ClaudePaneProps) {
               <Popover open={(atOpen && atMatches.length > 0) || (cmdOpen && cmdMatches.length > 0)}>
                 <PopoverAnchor asChild>
                   <div className="mx-chip flex flex-col rounded-[var(--mx-radius-lg)] border border-[var(--mx-border)] bg-[var(--mx-card-bg)] px-3 py-2 shadow-lg focus-within:border-[var(--mx-accent)]">
-                    <div className="flex items-end gap-2">
+                    {/* 附件条(2026-11-26):图片缩略图(asset 协议)/非图片文件名 chip,× 移除;
+                        随消息发送后整条消失。 */}
+                    {attach.attachments.length > 0 && (
+                      <div className="mb-1.5 flex flex-wrap gap-1.5 border-b border-[var(--mx-border)] pb-1.5">
+                        {attach.attachments.map((a) => {
+                          const thumb = attachmentThumbUrl(a);
+                          return (
+                            <div
+                              key={a.path}
+                              className="group/att relative flex items-center gap-1.5 rounded border border-[var(--mx-border)] bg-[var(--mx-surface)] px-1.5 py-1"
+                              title={a.path}
+                            >
+                              {thumb ? (
+                                <img
+                                  src={thumb}
+                                  alt={a.name}
+                                  className="h-10 w-10 shrink-0 rounded object-cover"
+                                  draggable={false}
+                                />
+                              ) : (
+                                <span className="grid h-6 w-6 shrink-0 place-items-center text-[var(--mx-faint)]" aria-hidden>
+                                  <IconFile />
+                                </span>
+                              )}
+                              {thumb ? null : (
+                                <span className="max-w-[120px] truncate text-[11px] text-[var(--mx-text)]">{a.name}</span>
+                              )}
+                              <button
+                                type="button"
+                                aria-label={t("claudepane.attachRemove")}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onClick={() => attach.remove(a.path)}
+                                className="grid h-4 w-4 shrink-0 place-items-center rounded-full bg-[var(--mx-border)] text-[10px] leading-none text-[var(--mx-text)] transition-colors hover:bg-[var(--mx-danger-bg)] hover:text-[var(--mx-danger)]"
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          );
+                        })}
+                        <span className="self-center text-[10px] text-[var(--mx-faint)]">{attach.attachments.length}/3</span>
+                      </div>
+                    )}
+                    <div className="flex items-end gap-1.5">
                     <div className="relative min-w-0 flex-1">
                       <textarea
                       ref={inputRef}
@@ -3077,14 +3340,63 @@ export function ClaudePane(props: ClaudePaneProps) {
                       style={{ fontSize, lineHeight: "1.5" }}
                     />
                     </div>
-                    {/* 按钮:busy 且无输入→中断;否则→发送(busy 时发送会自动中断续接)。双击 Esc 亦可中断。 */}
+                    {/* 输入框右侧动作钮组(2026-12-07 收紧):辅助钮(📎📝)28px、主钮(🥚➤)32px,
+                        gap 8→6px。items-end 底对齐下中心线补偿——主钮 mb-0.5(2px) 中心=18px,
+                        28px 辅助钮需 mb-1(4px) 中心=18px 才重合。 */}
+                    {/* 附件按钮(2026-11-26):📎 选取文件(≤3,图片缩略图/文件名 chip);
+                        拖拽文件进 pane 同收入。满 3 个置灰。 */}
+                    <button
+                      type="button"
+                      aria-label={t("claudepane.attach")}
+                      title={t("claudepane.attach")}
+                      disabled={attach.full}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={attach.pick}
+                      className="mb-1 grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--mx-muted)] transition-colors hover:bg-[var(--mx-accent-soft)] hover:text-[var(--mx-accent)] disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[var(--mx-muted)]"
+                    >
+                      <IconPaperclip size={16} strokeWidth={2.25} />
+                    </button>
+                    {/* 随记快捷钮(2026-12-07):输入框内容一键存项目随记(与孵化同范式——放入而非
+                        发送);有文字才显示,存成功清空(git 分支+最近提交后端自动采集)。 */}
+                    {input.trim() && (
+                      <button
+                        type="button"
+                        aria-label={t("claudepane.cmdNote")}
+                        title={t("claudepane.cmdNote")}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={async () => {
+                          if (await saveNote(input, "composer-button")) setInput("");
+                        }}
+                        className="mb-1 grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--mx-muted)] transition-colors hover:bg-[var(--mx-accent-soft)] hover:text-[var(--mx-accent)]"
+                      >
+                        <IconNote size={15} strokeWidth={2.25} />
+                      </button>
+                    )}
+                    {/* 孵化按钮(2026-11-26 收敛:仅 busy(执行/思考中)或有后台任务在跑时显示——
+                        空闲会话直接发送即可,排队无意义;busy/后台中点它 = 排队等空闲自动投,
+                        不打断正在跑的轮次/后台任务)。 */}
+                    {(busy || bgCount > 0) && input.trim() && (
+                      <button
+                        type="button"
+                        aria-label={t("claudepane.incubate")}
+                        title={t("claudepane.incubate")}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={async () => {
+                          const ok = await incubator.incubate(input);
+                          if (ok) setInput("");
+                        }}
+                        className="mb-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--mx-muted)] transition-colors hover:bg-[var(--mx-accent-soft)] hover:text-[var(--mx-accent)]"
+                      >
+                        <IconEgg />
+                      </button>
+                    )}
                     {busy && !input.trim() ? (
                       <button
                         type="button"
                         aria-label={t("claudepane.interrupt")}
                         onClick={handleInterrupt}
                         onMouseDown={(e) => e.stopPropagation()}
-                        className="mb-0.5 grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--mx-danger-bright)] transition-colors hover:bg-[var(--mx-danger-bg)] hover:text-[var(--mx-danger)]"
+                        className="mb-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--mx-danger-bright)] transition-colors hover:bg-[var(--mx-danger-bg)] hover:text-[var(--mx-danger)]"
                       >
                         <IconStop />
                       </button>
@@ -3095,7 +3407,7 @@ export function ClaudePane(props: ClaudePaneProps) {
                         onClick={handleSend}
                         disabled={!canSend}
                         onMouseDown={(e) => e.stopPropagation()}
-                        className="mb-0.5 grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--mx-muted)] transition-colors hover:bg-[var(--mx-accent-soft)] hover:text-[var(--mx-accent)] disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[var(--mx-muted)]"
+                        className="mb-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--mx-muted)] transition-colors hover:bg-[var(--mx-accent-soft)] hover:text-[var(--mx-accent)] disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[var(--mx-muted)]"
                       >
                         <IconSend />
                       </button>
@@ -3336,6 +3648,8 @@ export function ClaudePane(props: ClaudePaneProps) {
                                 // 单一真源(同分组分支):alias 与 model 双来源会让代理映射后
                                 // 的两个模型同时打勾。
                                 const active = m === activeModelName;
+                                // 近期异常置灰+悬浮说明(同分组分支,可点=强选逃生门)。
+                                const bad = getModelHealthEntry(m);
                                 return (
                                   <button
                                     key={m}
@@ -3348,12 +3662,18 @@ export function ClaudePane(props: ClaudePaneProps) {
                                       setPendingModel(m);
                                     }}
                                     className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left transition-colors ${
+                                      bad ? "opacity-40 " : ""
+                                    }${
                                       active
                                         ? "bg-[var(--mx-selected-bg)] text-[var(--mx-text)]"
                                         : "text-[var(--mx-muted)] hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
                                     }`}
+                                    title={bad ? healthTooltip(bad) : m}
                                   >
                                     <span className="flex-1 truncate font-mono text-[11px] font-semibold" title={m}>{m}</span>
+                                    {bad && (
+                                      <span className="shrink-0 text-[10px] text-[var(--mx-warning-bright)]" aria-hidden>⚠</span>
+                                    )}
                                     {active && (
                                       <svg className="h-3 w-3 shrink-0 text-[var(--mx-accent)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" aria-hidden>
                                         <path d="M5 13l4 4L19 7" />
@@ -3992,6 +4312,11 @@ export function ClaudePane(props: ClaudePaneProps) {
                 {exportToast.msg}
               </Toast>
             )}
+            {noteToast && (
+              <Toast tone={noteToast.ok ? "warning" : "danger"} onClose={() => setNoteToast(null)}>
+                {noteToast.msg}
+              </Toast>
+            )}
     </article>
   );
 }
@@ -4081,6 +4406,7 @@ const MessageRow = memo(function MessageRow({
   onResend,
   onAnswerQuestion,
   activeQuestionId,
+  questionAuto,
   approvalActiveId,
   approvalActiveIdx,
   contextWindow,
@@ -4109,6 +4435,8 @@ const MessageRow = memo(function MessageRow({
    *  区分「等待中(选项可点)」与「已回复(muted 灰化)」——CLI 不回填 tool_result,
    *  已答判定只能靠这个单一真源。 */
   activeQuestionId: string | null;
+  /** 自动选择倒计时(见 ClaudePane questionAuto;仅 active 问题卡非 null,其余恒 null)。 */
+  questionAuto?: { deadline: number; label: string } | null;
   /** 键盘流当前待确认 block 的 id(见 ClaudePane activeApproval);null=无待确认。 */
   approvalActiveId: string | null;
   /** 本消息内待确认 block 的键盘高亮索引(0-3);消息不含 active block 时恒 -1(memo 稳定)。 */
@@ -4148,9 +4476,10 @@ const MessageRow = memo(function MessageRow({
     const done = kind === "bg_done";
     const resumed = kind === "history_resumed";
     const addedDir = kind === "add_dir";
+    const autoResumed = kind === "auto_resumed";
     const hist = message.notice?.history;
-    const ok = done || (resumed && !hist?.failed) || addedDir;
-    const tone = stopped ? "var(--mx-warning-bright)" : ok ? (resumed || addedDir ? "var(--mx-info)" : "var(--mx-success-bright)") : "var(--mx-danger-bright)";
+    const ok = done || (resumed && !hist?.failed) || addedDir || autoResumed;
+    const tone = stopped ? "var(--mx-warning-bright)" : ok ? (resumed || addedDir || autoResumed ? "var(--mx-info)" : "var(--mx-success-bright)") : "var(--mx-danger-bright)";
     const label = stopped
       ? t("claudepane.bgTaskStoppedLabel")
       : done
@@ -4161,13 +4490,16 @@ const MessageRow = memo(function MessageRow({
             : t("claudepane.historyResumed", { n: hist?.count ?? 0 })
           : addedDir
             ? t("claudepane.addDirDone")
-            : t("claudepane.bgTaskFailedLabel");
+            : autoResumed
+              ? t("claudepane.autoResumed")
+              : t("claudepane.bgTaskFailedLabel");
     // 后台任务 notice 的 summary 是 claude 原文直接拼;添加工作目录 notice 的 summary 是路径
     // 原文直接拼;历史回填 notice 的附注(截断提示)走 i18n。
     const suffix = resumed ? (hist?.truncated ? t("claudepane.historyTruncated") : "") : message.notice?.summary;
     return (
+      // 左对齐(2026-12-07 用户反馈:居中时 suffix 超长导致标识位置漂移不齐)——
+      // 标识+label 固定最左,suffix 跟随,右侧虚线 flex-1 占位延伸保持轻提示层次。
       <div className="my-2 flex items-center gap-3 select-none">
-        <div className="h-px flex-1" style={{ borderTop: "1px dashed rgba(148,163,184,0.32)", background: "transparent" }} />
         {/* 容器可收缩(min-w-0 shrink)+suffix anywhere 断行:后台任务 summary 是 claude 原文
             (常含无空格长命令串),不可断会撑高整行 min-content,顶出消息流横向滚动条。 */}
         <span className="flex min-w-0 shrink items-center gap-1.5 text-[10px] text-[var(--mx-faint)]">
@@ -4181,7 +4513,7 @@ const MessageRow = memo(function MessageRow({
             </svg>
           )}
           <span className="shrink-0" style={{ color: tone }}>{label}</span>
-          {/* summary 限 3 行内部滚动(claude 原文,后台任务输出常巨长,全量渲染把居中通知行
+          {/* summary 限 3 行内部滚动(claude 原文,后台任务输出常巨长,全量渲染会把通知行
               撑成大块,淹没消息流)。 */}
           {suffix && <span className="mx-scroll-pretty max-h-12 min-w-0 overflow-y-auto [overflow-wrap:anywhere]">{suffix}</span>}
         </span>
@@ -4271,6 +4603,7 @@ const MessageRow = memo(function MessageRow({
                     onFeedback={onFeedback}
                     onAnswerQuestion={onAnswerQuestion}
                     activeQuestionId={activeQuestionId}
+                    questionAuto={questionAuto}
                     approvalActiveId={approvalActiveId}
                     approvalActiveIdx={-1}
                     bashCommandOpen
@@ -4299,6 +4632,7 @@ const MessageRow = memo(function MessageRow({
               onFeedback={onFeedback}
               onAnswerQuestion={onAnswerQuestion}
               activeQuestionId={activeQuestionId}
+              questionAuto={questionAuto}
               approvalActiveId={approvalActiveId}
               approvalActiveIdx={approvalActiveIdx}
               bashCommandOpen={bashCommandOpen}
@@ -4426,6 +4760,7 @@ function BlockView({
   onFeedback,
   onAnswerQuestion,
   activeQuestionId,
+  questionAuto,
   approvalActiveId,
   approvalActiveIdx,
   bashCommandOpen,
@@ -4443,6 +4778,8 @@ function BlockView({
   onAnswerQuestion?: (text: string) => void;
   /** 当前「AI 等你选」的提问 block id;null=无(见 MessageRow 同名 prop)。 */
   activeQuestionId: string | null;
+  /** 自动选择倒计时(见 MessageRow 同名 prop;仅 active 问题卡非 null)。 */
+  questionAuto?: { deadline: number; label: string } | null;
   /** 键盘流当前待确认 block 的 id;null=无待确认(见 ClaudePane activeApproval)。 */
   approvalActiveId: string | null;
   /** 本消息内待确认 block 的键盘高亮索引;非 active block 恒 -1(memo 稳定)。 */
@@ -4528,6 +4865,7 @@ function BlockView({
         t={t}
         active={activeQuestionId === block.id}
         onAnswer={onAnswerQuestion}
+        autoAnswer={questionAuto}
       />
     );
   }
@@ -4551,19 +4889,32 @@ function BlockView({
 /** AskUserQuestion 问题卡(2026-11-25):AI 在消息流里给用户选项等回答——非审批框(那是
  *  can_use_tool 权限链)。等待中(active):问题原文 + 选项 chips 可点,点击 = 把 label 作为
  *  消息发出(与手动打字回复完全同链,零新协议);已回复/作废:整卡 muted + 「已回复」标注。
- *  active 判定来自 state.pendingQuestion(单一真源;CLI 不回填 tool_result,轮次水位清除)。 */
+ *  active 判定来自 state.pendingQuestion(单一真源;CLI 不回填 tool_result,轮次水位清除)。
+ *  自动选择(2026-11-26):autoAnswer 非空时卡内亮倒计时 chip(N 秒后自动选择:label),
+ *  到点由 ClaudePane 层 timer 代发(此处只展示不执行);内部 500ms 心跳自驱重渲染,
+ *  不击穿父级 memo——对齐代批宽限 chip 的模式。 */
 function QuestionCard({
   block,
   t,
   active,
   onAnswer,
+  autoAnswer,
 }: {
   block: Extract<ClaudeBlock, { type: "tool_use" }>;
-  t: (k: string) => string;
+  t: (k: string, opts?: Record<string, unknown>) => string;
   active: boolean;
   onAnswer?: (text: string) => void;
+  autoAnswer?: { deadline: number; label: string } | null;
 }) {
   const parsed = parseAskUserQuestionInput(block.input);
+  // 倒计时心跳:仅 active 且带 autoAnswer 时启动(hooks 须在 early return 前无条件声明)。
+  const counting = active && !!autoAnswer;
+  const [, setCountTick] = useState(0);
+  useEffect(() => {
+    if (!counting) return;
+    const id = window.setInterval(() => setCountTick((n) => n + 1), 500);
+    return () => window.clearInterval(id);
+  }, [counting]);
   if (!parsed) return null;
   return (
     <div
@@ -4580,6 +4931,15 @@ function QuestionCard({
           </span>
         )}
       </div>
+      {/* 自动选择倒计时(样式对齐代批宽限 chip):用户看着倒计时,手点任一选项即取消。 */}
+      {active && autoAnswer && (
+        <div className="mx-chip mb-1.5 px-2 py-1 text-[11px] tabular-nums" style={{ background: "#3b82f61a", color: "#3b82f6" }}>
+          {t("claudepane.questionAuto", {
+            s: Math.max(0, Math.ceil((autoAnswer.deadline - Date.now()) / 1000)),
+            label: autoAnswer.label,
+          })}
+        </div>
+      )}
       <div dir="auto" className="text-xs leading-relaxed text-[var(--mx-text)]">
         {parsed.question}
       </div>
@@ -5791,6 +6151,120 @@ function IconStop() {
     <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
       <rect x="6" y="6" width="12" height="12" rx="2" />
     </svg>
+  );
+}
+
+/** 孵化按钮图标(蛋形):输入框一键排队消息等会话空闲自动投。
+ *  size 可调(2026-11-26 图标统一精修):按钮 18 与发送同档,孵化 pill 徽标 11 同图形
+ *  缩小——emoji(🥚)在 Win 上走 Segoe Emoji 渲染,与 SVG 线性图标风格割裂,已全替换。 */
+function IconEgg({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
+      <path d="M12 21.5c4.1 0 7.5-3.2 7.5-7.2 0-3.3-2.3-7.2-4.3-9.8C14.4 3 13.4 2.5 12 2.5S9.6 3 8.8 4.5C6.8 7.1 4.5 11 4.5 14.3c0 4 3.4 7.2 7.5 7.2z" />
+    </svg>
+  );
+}
+
+/** 随记快捷钮图标(铅笔,线性):输入框一键存项目随记;与 /note slash 的 ✎ glyph 同语义。 */
+function IconNote({ size = 18, strokeWidth = 2 }: { size?: number; strokeWidth?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+    </svg>
+  );
+}
+
+/** 附件按钮图标(回形针,斜置款):文件选取/拖拽(≤3)。
+ *  2026-11-27 用户反馈按钮偏大:📎 收小一档(28px 钮 + 16px 图标)与主按钮分层——
+ *  辅助入口小、发送/孵化大;16px 下 strokeWidth 提 2.25 补偿(实际线宽 1.5px,
+ *  与 18px+strokeWidth 2 的主按钮粗细一致,不显细淡)。 */
+function IconPaperclip({ size = 18, strokeWidth = 2 }: { size?: number; strokeWidth?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+    </svg>
+  );
+}
+
+/** 文件图标(折角文档,线性):附件条非图片 chip 用(替换 📄 emoji,风格统一)。 */
+function IconFile({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z" />
+      <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+    </svg>
+  );
+}
+
+/** 自动选择策略(2026-11-26;用户:「不一定选推荐的,要根据我的记忆、习惯有自己的判断」):
+ *  ①习惯优先——同问题(归一化匹配)用户手点过且该 label 仍在当前选项里 → 沿用历史偏好;
+ *  ②label 带 "(Recommended)" 标注的选项(Claude Code 规范推荐项常显式标注);
+ *  ③第一项(AI 倾向项常排第一)。习惯记忆见 domain/questionHabit.ts。 */
+function pickAutoAnswerLabel(options: { label: string }[], question: string): string {
+  const habit = lookupQuestionHabit(question);
+  if (habit && options.some((o) => o.label === habit)) return habit;
+  const rec = options.find((o) => /\(Recommended\)/i.test(o.label));
+  return rec?.label ?? options[0]?.label ?? "";
+}
+
+/** 孵化排队徽标(2026-11-26 位置优化,用户:「放执行/思考这行,消息框上方右侧」):
+ *  小 pill(🥚 N)挂状态行右侧,点开 Popover 列表逐条取消;取代原全宽独立提示行。
+ *  空列表返回 null(三处落点——busy 行/非 busy bg 行/兜底右对齐行——统一用它)。 */
+function IncubatorBadge({
+  items,
+  cancel,
+  t,
+  align,
+}: {
+  items: { id: string; text: string; status: string }[];
+  cancel: (id: string) => void;
+  t: (key: string, opts?: Record<string, unknown>) => string;
+  align?: "start" | "center" | "end";
+}) {
+  if (items.length === 0) return null;
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          aria-label={t("claudepane.incubating", { n: items.length })}
+          title={t("claudepane.incubating", { n: items.length })}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="flex shrink-0 items-center gap-1 rounded bg-[var(--mx-border)] px-1.5 py-0.5 text-[10px] text-[var(--mx-muted)] transition-colors hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
+        >
+          <IconEgg size={11} />
+          {items.length}
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        side="top"
+        align={align ?? "end"}
+        sideOffset={4}
+        onOpenAutoFocus={(e) => e.preventDefault()}
+        className="mx-menu mx-scroll-pretty max-h-[50vh] w-[380px] max-w-[calc(100vw-2rem)] overflow-y-auto border border-[var(--mx-border)] bg-[var(--mx-surface)] p-1.5 shadow-xl"
+      >
+        <div className="px-1.5 pb-1 pt-0.5 text-[11px] text-[var(--mx-faint)]">{t("claudepane.incubateListTitle")}</div>
+        {items.map((it) => (
+          <div key={it.id} className="group/inc flex items-start gap-2 rounded px-1.5 py-1 hover:bg-[var(--mx-hover-bg)]">
+            <span className="mt-0.5 shrink-0 text-[10px] text-[var(--mx-faint)]">
+              {it.status === "queued" ? t("claudepane.incubateQueued") : t("claudepane.incubatePending")}
+            </span>
+            <span className="min-w-0 flex-1 break-all text-[12px] leading-snug text-[var(--mx-text)]" title={it.text}>
+              {it.text}
+            </span>
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => cancel(it.id)}
+              className="shrink-0 rounded bg-[var(--mx-border)] px-1.5 py-0.5 text-[10px] text-[var(--mx-muted)] opacity-0 transition-opacity group-hover/inc:opacity-100 hover:bg-[var(--mx-danger-bg)] hover:text-[var(--mx-danger)]"
+            >
+              {t("claudepane.incubateCancel")}
+            </button>
+          </div>
+        ))}
+      </PopoverContent>
+    </Popover>
   );
 }
 

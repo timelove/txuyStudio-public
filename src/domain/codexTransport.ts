@@ -13,6 +13,7 @@ import type { CodexBlock, CodexMessage } from "./codexStream";
 import { codexStatusRegistry } from "./codexStatusRegistry";
 import { DEFAULT_CODEX_PERMISSION } from "./codexPermission";
 import { DEFAULT_CODEX_SANDBOX } from "./codexSandbox";
+import type { PaneAttachment } from "./paneAttachments";
 import { loadCodexProviders } from "./codexProviders";
 import {
   fetchAiCliSessionMessages,
@@ -459,8 +460,9 @@ export class CodexTransport {
     }
   }
 
-  /** 发送一条消息(spawn 一轮 codex exec;busy 时组件层先 interrupt)。 */
-  async send(prompt: string): Promise<void> {
+  /** 发送一条消息(spawn 一轮 codex exec;busy 时组件层先 interrupt)。
+   *  attachments(2026-11-26):图片走 app-server localImage(路径直传),非图片路径文本。 */
+  async send(prompt: string, opts?: { attachments?: PaneAttachment[] }): Promise<void> {
     if (this.sendingPromise) {
       await this.sendingPromise.catch(() => {});
     }
@@ -476,7 +478,7 @@ export class CodexTransport {
     this.emit();
     const isNewSession = this.pendingNewSession;
     this.pendingNewSession = false;
-    this.sendingPromise = this.doSend(prompt, isNewSession);
+    this.sendingPromise = this.doSend(prompt, isNewSession, opts?.attachments);
     try {
       await this.sendingPromise;
     } finally {
@@ -587,7 +589,7 @@ export class CodexTransport {
     return ov;
   }
 
-  private async doSend(prompt: string, isNewSession: boolean) {
+  private async doSend(prompt: string, isNewSession: boolean, attachments?: PaneAttachment[]) {
     await this.ensureListening();
     const resumeSessionId = isNewSession ? null : this.resumeSessionId;
     try {
@@ -603,6 +605,7 @@ export class CodexTransport {
         resumeSessionId,
         newSession: isNewSession,
         providerOverrides: this.buildProviderOverrides(),
+        attachments: attachments?.length ? attachments : null,
       });
       // 消费掉一次性 resume 注入(SessionBrowser 恢复);后续轮走后端 registry live id。
       if (!isNewSession) this.resumeSessionId = null;

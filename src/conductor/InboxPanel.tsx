@@ -10,7 +10,7 @@
  * 左边框竖线 = 同链边界,活跃置顶/完结沉底,数据层仍在 orchestrate 计划状态机)。
  * 所有命令成功后经 onChanged 通知 Shell refetch。
  */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import type {
@@ -120,6 +120,9 @@ export function QuickDispatch({
     }
   };
 
+  /** 存随记已拆出(2026-12-07 用户:「随记也是单独的输入框,不用放孵化里面」)——
+   *  随记录入入口在随记列(NotesColumn)自带输入框,孵化采集框只管派活/孵化。 */
+
   /** 直发(2026-11-16 用户:「我本质就是直接发送这个消息就行了,不需要建议」):
    *  存入驿站 + 立即投递到选中目标,一次动作完成——用完即走的查询/指令类消息
    *  不用再去下方任务行点一遍。须先选目标;后端登记验收,终态只出验收结果不出建议。 */
@@ -164,8 +167,15 @@ export function QuickDispatch({
   // 编排卡/孵化计划分组/验收/流水线/续段不动,已有计划照常跑完,DecisionPanel 的
   // 「发起续段」仍走 conductor_plan_create。
 
+  /** 验收标准展开态(2026-12-07 AI pane 化:从常驻 input 行收进底部选项行的切换钮,
+   *  默认收起;有值时钮高亮显示截断值,再点可收起改/清)。 */
+  const [accOpen, setAccOpen] = useState(false);
+
   return (
-    <div className="mx-chip flex shrink-0 flex-col gap-2 border border-[var(--mx-border)] bg-[var(--mx-surface-soft)] px-2.5 py-2.5 text-xs">
+    // 输入框卡片正常底 card-bg(2026-12-07 用户九改定稿:「列表背景色黑点,输入框
+    // 正常,就和工作台的一样」——行卡深、输入框凸,方向与七改相反),focus-within
+    // accent 边框同 AI pane。
+    <div className="mx-chip flex min-h-[136px] shrink-0 flex-col rounded-[var(--mx-radius-lg)] border border-[var(--mx-border)] bg-[var(--mx-card-bg)] px-2.5 py-2 text-xs focus-within:border-[var(--mx-accent)]">
       <textarea
         value={draft.text}
         onChange={(e) => onDraftChange({ ...draft, text: e.target.value })}
@@ -179,26 +189,35 @@ export function QuickDispatch({
         }}
         rows={2}
         placeholder={t("conductor.quick.placeholder")}
-        className="mx-chip min-h-[3rem] w-full resize-y bg-[var(--mx-hover-bg)] px-2.5 py-1.5 text-xs leading-5 outline-none placeholder:text-[var(--mx-muted)] focus:ring-1 focus:ring-[var(--mx-accent)]"
+        className="mb-1.5 min-h-[3rem] w-full flex-1 resize-y bg-transparent leading-5 outline-none placeholder:text-[var(--mx-muted)]"
       />
-      {/* 验收标准(可选,2026-11-18 用户「验收的时候有个尺度」):任务文本说「做什么」,
-          标准说「做到什么才算数」;投递随 PendingVerdict 登记,验收以此为尺度、意图兜底。 */}
-      <input
-        value={acceptance}
-        onChange={(e) => setAcceptance(e.target.value)}
-        placeholder={t("conductor.quick.acceptancePlaceholder")}
-        className="mx-chip h-7 w-full bg-[var(--mx-hover-bg)] px-2.5 text-[11px] leading-5 outline-none placeholder:text-[var(--mx-muted)] focus:ring-1 focus:ring-[var(--mx-accent)]"
-      />
-      {/* 目标选择行:项目 → 会话(选择即加入 chips);chips 可删。目标只预挂条目,不直接投。 */}
-      <div className="flex items-center gap-1.5">
+      {/* 验收标准展开行(可选):任务文本说「做什么」,标准说「做到什么才算数」;
+          投递随 PendingVerdict 登记,验收以此为尺度、意图兜底。 */}
+      {accOpen && (
+        <input
+          autoFocus
+          value={acceptance}
+          onChange={(e) => setAcceptance(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setAccOpen(false);
+          }}
+          placeholder={t("conductor.quick.acceptancePlaceholder")}
+          className="mx-chip mt-1.5 h-7 w-full bg-[var(--mx-hover-bg)] px-2.5 text-[11px] leading-5 outline-none placeholder:text-[var(--mx-muted)] focus:ring-1 focus:ring-[var(--mx-accent)]"
+        />
+      )}
+      {/* 框内底部选项行(AI pane 同款:border-t 贴下沿,小字号 flex-wrap)。mb-1.5 保底
+          间距(动作行 mt-auto 吸余量,外卡 min-h 136px 与随记输入卡等高)。 */}
+      <div className="mb-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-[var(--mx-border)] pt-1.5 text-[11px]">
+        {/* 目标选择:项目 → 会话(选择即加入 chips);chips 可删。目标只预挂条目,不直接投。 */}
         <select
           value={projectId}
           onChange={(e) => {
             setProjectId(e.target.value);
             setTabId("");
           }}
-          className="mx-chip h-7 max-w-[38%] shrink cursor-pointer bg-[var(--mx-hover-bg)] px-1.5 text-[11px] text-[var(--mx-text)] outline-none"
+          className="mx-chip h-6 max-w-[36%] shrink cursor-pointer bg-[var(--mx-hover-bg)] px-1.5 text-[11px] text-[var(--mx-text)] outline-none"
           aria-label={t("conductor.inbox.pickProject")}
+          title={t("conductor.inbox.pickProject")}
         >
           <option value="">{t("conductor.inbox.pickProject")}</option>
           {projects.map((p) => (
@@ -215,8 +234,9 @@ export function QuickDispatch({
             setTabId("");
           }}
           disabled={!projectId || tabOptions.length === 0}
-          className="mx-chip h-7 min-w-0 flex-1 cursor-pointer bg-[var(--mx-hover-bg)] px-1.5 text-[11px] text-[var(--mx-text)] outline-none disabled:cursor-default disabled:opacity-50"
+          className="mx-chip h-6 min-w-0 flex-1 cursor-pointer bg-[var(--mx-hover-bg)] px-1.5 text-[11px] text-[var(--mx-text)] outline-none disabled:cursor-default disabled:opacity-50"
           aria-label={t("conductor.inbox.pickSession")}
+          title={t("conductor.inbox.pickSession")}
         >
           <option value="">
             {tabOptions.length === 0 && projectId
@@ -236,9 +256,42 @@ export function QuickDispatch({
             );
           })}
         </select>
+        {/* 验收标准切换钮:收起态灰、有值高亮显示截断值。 */}
+        <button
+          type="button"
+          onClick={() => setAccOpen(!accOpen)}
+          title="验收标准(可选):做到什么才算完成——投递随验收登记,LLM 以此为尺度判定"
+          className={`mx-chip h-6 shrink-0 cursor-pointer px-1.5 text-[11px] transition-colors ${
+            acceptance
+              ? "bg-[var(--mx-accent-soft)] text-[var(--mx-accent)]"
+              : accOpen
+                ? "bg-[var(--mx-hover-bg)] text-[var(--mx-text)]"
+                : "bg-transparent text-[var(--mx-muted)] hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
+          }`}
+        >
+          ✓ 验收{acceptance ? `: ${acceptance.length > 10 ? `${acceptance.slice(0, 10)}…` : acceptance}` : ""}
+        </button>
+        {/* 权限上限(P2c):任务期内该派活目标的代批判定不得超过此级(confirm=只读也弹卡;
+            deny=confirm 也带高危标);验收终态自动收回。 */}
+        <select
+          value={ceiling}
+          onChange={(e) => setCeiling(e.target.value as "" | "confirm" | "deny")}
+          className={`mx-chip h-6 shrink-0 cursor-pointer px-1.5 text-[11px] outline-none ${
+            ceiling
+              ? "bg-[var(--mx-accent-soft)] text-[var(--mx-accent)]"
+              : "bg-transparent text-[var(--mx-muted)] hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
+          }`}
+          aria-label={t("conductor.quick.ceilingLabel")}
+          title="权限上限:任务期内目标会话的代批不超过此级(confirm=只读也弹卡;deny=高危全拒)"
+        >
+          <option value="">{t("conductor.quick.ceilingNone")}</option>
+          <option value="confirm">{t("conductor.quick.ceilingConfirm")}</option>
+          <option value="deny">{t("conductor.quick.ceilingDeny")}</option>
+        </select>
       </div>
+      {/* 目标 chips(有目标才出现)。 */}
       {draft.targets.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1">
+        <div className="mb-1.5 flex flex-wrap items-center gap-1">
           {draft.targets.map((x) => {
             // tab 查找带项目条件(tabId 仅项目内唯一,裸 id 撞名会拿错 pane 标题)。
             const label = `${projects.find((p) => p.id === x.projectId)?.name ?? x.projectId}/${
@@ -247,10 +300,10 @@ export function QuickDispatch({
             return (
               <span
                 key={`${x.projectId}/${x.tabId}`}
-                className="mx-chip flex h-6 items-center gap-1 bg-[var(--mx-accent-soft)] px-1.5 text-[11px] text-[var(--mx-accent)]"
+                className="mx-chip flex h-5 items-center gap-1 bg-[var(--mx-accent-soft)] px-1.5 text-[10px] text-[var(--mx-accent)]"
                 title={label}
               >
-                <span className="max-w-[220px] truncate">{label}</span>
+                <span className="max-w-[180px] truncate">{label}</span>
                 <button
                   type="button"
                   aria-label={t("conductor.inbox.removeTarget")}
@@ -259,7 +312,7 @@ export function QuickDispatch({
                   }
                   className="cursor-pointer opacity-70 hover:opacity-100"
                 >
-                  <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
+                  <svg width="8" height="8" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden>
                     <path d="M6 6l12 12M18 6L6 18" />
                   </svg>
                 </button>
@@ -268,30 +321,17 @@ export function QuickDispatch({
           })}
         </div>
       )}
-      {/* 权限上限(P2c):任务期内该派活目标的代批判定不得超过此级(confirm=只读也弹卡;
-          deny=confirm 也带高危标);验收终态自动收回。 */}
-      <div className="flex items-center gap-1.5">
-        <span className="shrink-0 text-[11px] text-[var(--mx-muted)]">{t("conductor.quick.ceilingLabel")}</span>
-        <select
-          value={ceiling}
-          onChange={(e) => setCeiling(e.target.value as "" | "confirm" | "deny")}
-          className="mx-chip h-7 min-w-0 flex-1 cursor-pointer bg-[var(--mx-hover-bg)] px-1.5 text-[11px] text-[var(--mx-text)] outline-none"
-          aria-label={t("conductor.quick.ceilingLabel")}
-        >
-          <option value="">{t("conductor.quick.ceilingNone")}</option>
-          <option value="confirm">{t("conductor.quick.ceilingConfirm")}</option>
-          <option value="deny">{t("conductor.quick.ceilingDeny")}</option>
-        </select>
-      </div>
-      {/* 底行:错误/提示占左,主按钮钉右;无消息时显示流程 hint 占位,行高稳定。 */}
-      <div className="flex items-center gap-2">
+      {/* 动作行(AI pane 同款 icon 钮组):提示/错误占左,icon 触发钮钉右+悬浮提示。
+          mt-auto 贴底(余量被 textarea flex-1 吸收,外卡恒 min-h 136px)。
+          存驿站=托盘(与面板头同图形,语义「入驿站」);直发=上箭头(同 AI pane 发送)。 */}
+      <div className="mt-auto flex items-center gap-2">
         {error || notice ? (
           <span className={`min-w-0 flex-1 truncate text-[11px] ${error ? "text-[#ef4444]" : "text-[var(--mx-accent)]"}`} title={error ?? notice ?? undefined}>
             {error ?? notice}
           </span>
         ) : (
           <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--mx-muted)] opacity-70">
-            {t("conductor.quick.saveHint")}
+            Enter 存驿站 · Ctrl+Enter 直发
           </span>
         )}
         {(error || notice) && (
@@ -311,19 +351,30 @@ export function QuickDispatch({
           type="button"
           disabled={!draft.text.trim() || busy}
           title={t("conductor.quick.saveHint")}
+          aria-label={t("conductor.quick.saveToList")}
           onClick={() => void save()}
-          className="mx-chip h-8 shrink-0 cursor-pointer bg-[var(--mx-hover-bg)] px-3 text-xs text-[var(--mx-muted)] hover:text-[var(--mx-text)] disabled:cursor-default disabled:opacity-40"
+          className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--mx-muted)] transition-colors hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)] disabled:cursor-not-allowed disabled:opacity-30"
         >
-          {t("conductor.quick.saveToList")}
+          {/* 托盘+下箭头:存入驿站列表(不投)。 */}
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+            <path d="M12 3v10" />
+            <path d="M8 9l4 4 4-4" />
+            <path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" />
+          </svg>
         </button>
         <button
           type="button"
           disabled={!draft.text.trim() || draft.targets.length === 0 || busy}
           title={draft.targets.length === 0 ? t("conductor.quick.needTarget") : t("conductor.quick.saveAndSendHint")}
+          aria-label={busy ? t("conductor.quick.saving") : t("conductor.quick.saveAndSend")}
           onClick={() => void saveAndSend()}
-          className="mx-chip h-8 shrink-0 cursor-pointer bg-[var(--mx-accent-soft)] px-3 text-xs font-medium text-[var(--mx-accent)] disabled:cursor-default disabled:opacity-40"
+          className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-[var(--mx-accent-soft)] text-[var(--mx-accent)] transition-colors hover:bg-[var(--mx-hover-bg)] disabled:cursor-not-allowed disabled:opacity-30"
         >
-          {busy ? t("conductor.quick.saving") : t("conductor.quick.saveAndSend")}
+          {/* 直发:上箭头(与 AI pane 发送同款图形)。 */}
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+            <path d="M12 19V5" />
+            <path d="M5 12l7-7 7 7" />
+          </svg>
         </button>
       </div>
     </div>
@@ -508,7 +559,7 @@ function PlanGroupRow({
   };
   return (
     <li
-      className={`mx-chip flex flex-col gap-1 border border-[var(--mx-border)] bg-[var(--mx-surface-soft)] px-2.5 py-2 text-xs ${
+      className={`mx-chip flex flex-col gap-1 border border-[var(--mx-border)] bg-[var(--mx-card-inner)] px-2.5 py-2 text-xs ${
         active ? "" : "opacity-75"
       }`}
       style={{ borderLeft: `2px solid ${color}` }}
@@ -646,6 +697,31 @@ function InboxRow({
   /** 循环开关(条目已有 repeatMinutes 即视为曾设过,默认勾上让人看见现状)。 */
   const [repeatOn, setRepeatOn] = useState(item.repeatMinutes !== null);
   const [repeatMin, setRepeatMin] = useState(item.repeatMinutes ?? 30);
+  /** 编辑态(2026-12-07:未投出的 Pending/Queued 可改文案):textarea + 保存/取消。 */
+  const editable = item.status === "pending" || item.status === "queued";
+  const [editing, setEditing] = useState(false);
+  const [editText, setEditText] = useState(item.text);
+  const [saving, setSaving] = useState(false);
+
+  const saveEdit = async () => {
+    if (saving) return;
+    const text = editText.trim();
+    if (!text) {
+      onNotice("内容为空");
+      return;
+    }
+    setSaving(true);
+    try {
+      await invoke("conductor_inbox_update", { id: item.id, text });
+      setEditing(false);
+      onNotice("孵化条目已更新");
+      onChanged();
+    } catch (e) {
+      onFail(e);
+    } finally {
+      setSaving(false);
+    }
+  };
 
   // Dismissed 之外都能投(重复投递);循环控件同理。
   const dispatchable = item.status !== "dismissed";
@@ -722,6 +798,17 @@ function InboxRow({
     }
   };
 
+  /** 手动排序(2026-12-07 用户:「堆栈里面的执行顺序我可以手动调整」):上移/下移
+   *  一位(可排序子序列 = Pending+Queued 内相邻交换);投递链按列表顶部优先领取。 */
+  const move = async (direction: "up" | "down") => {
+    try {
+      await invoke("conductor_inbox_move", { id: item.id, direction });
+      onChanged();
+    } catch (e) {
+      onFail(e);
+    }
+  };
+
   const remove = async () => {
     try {
       await invoke("conductor_inbox_remove", { id: item.id });
@@ -732,7 +819,7 @@ function InboxRow({
   };
 
   return (
-    <li className="mx-chip flex flex-col gap-1.5 border border-[var(--mx-border)] bg-[var(--mx-surface-soft)] px-2.5 py-2 text-xs transition-opacity">
+    <li className="mx-chip flex flex-col gap-1.5 border border-[var(--mx-border)] bg-[var(--mx-card-inner)] px-2.5 py-2 text-xs transition-opacity">
       {/* 首行:状态点 + 文本 + 时间 + 移除。 */}
       <div className="flex items-center gap-2">
         <span aria-hidden className="h-2 w-2 shrink-0 rounded-full" style={{ background: STATUS_COLOR[item.status] }} />
@@ -761,6 +848,51 @@ function InboxRow({
         <span className="w-14 shrink-0 text-right text-[var(--mx-muted)] tabular-nums opacity-80">
           {relativeTime(item.createdMs, t)}
         </span>
+        {/* 排序(未投出可调;2026-12-07 用户:「堆栈执行顺序手动调整」——上/下移一位,
+            列表顶部优先投递)。 */}
+        {editable && !editing && (
+          <span className="flex shrink-0 flex-col leading-none">
+            <button
+              type="button"
+              aria-label="move up"
+              title="上移(排前面的先投递)"
+              onClick={() => void move("up")}
+              className="cursor-pointer text-[var(--mx-muted)] hover:text-[var(--mx-text)]"
+            >
+              <svg width="9" height="8" viewBox="0 0 10 6" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="M1 5l4-4 4 4" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              aria-label="move down"
+              title="下移"
+              onClick={() => void move("down")}
+              className="cursor-pointer text-[var(--mx-muted)] hover:text-[var(--mx-text)]"
+            >
+              <svg width="9" height="8" viewBox="0 0 10 6" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="M1 1l4 4 4-4" />
+              </svg>
+            </button>
+          </span>
+        )}
+        {/* 编辑(未投出可改文案;2026-12-07 用户需求)。 */}
+        {editable && !editing && (
+          <button
+            type="button"
+            aria-label="edit"
+            title="编辑任务文案(未投出前可改)"
+            onClick={() => {
+              setEditText(item.text);
+              setEditing(true);
+            }}
+            className="shrink-0 cursor-pointer text-[var(--mx-muted)] hover:text-[var(--mx-text)]"
+          >
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+            </svg>
+          </button>
+        )}
         <button
           type="button"
           aria-label={t("conductor.inbox.remove")}
@@ -773,6 +905,44 @@ function InboxRow({
           </svg>
         </button>
       </div>
+      {/* 编辑态行:textarea + 保存/取消(替换原文案行只改文本,targets 等其余编辑留后续)。 */}
+      {editing && (
+        <div className="flex flex-col gap-1.5 pl-4">
+          <textarea
+            autoFocus
+            value={editText}
+            onChange={(e) => setEditText(e.target.value)}
+            onKeyDown={(e) => {
+              // Ctrl+Enter 保存 / Esc 取消(Enter 留给换行,多行任务文案)。
+              if (e.key === "Escape") {
+                setEditing(false);
+              } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                void saveEdit();
+              }
+            }}
+            rows={2}
+            className="mx-chip min-h-[2.5rem] w-full resize-y bg-[var(--mx-hover-bg)] px-2 py-1 text-xs leading-5 outline-none focus:ring-1 focus:ring-[var(--mx-accent)]"
+          />
+          <div className="flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void saveEdit()}
+              className="mx-chip h-6 cursor-pointer bg-[var(--mx-accent-soft)] px-2 text-[10px] font-medium text-[var(--mx-accent)] disabled:cursor-default disabled:opacity-40"
+            >
+              {saving ? "保存中…" : "保存"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditing(false)}
+              className="mx-chip h-6 cursor-pointer bg-[var(--mx-hover-bg)] px-2 text-[10px] text-[var(--mx-muted)] hover:text-[var(--mx-text)]"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
       {/* 次行(可投递):路由 + 目标选择 + 投递。 */}
       {dispatchable && (
         <div className="flex items-center gap-1.5 pl-4">
@@ -945,5 +1115,221 @@ function InboxRow({
         </div>
       )}
     </li>
+  );
+}
+
+/** 项目随记条目(与后端 ProjectNoteView 对齐,serde flatten camelCase)。 */
+export type ProjectNoteItem = {
+  id: string;
+  createdMs: number;
+  text: string;
+  gitBranch: string | null;
+  gitCommit: string | null;
+  source: string;
+  projectId: string;
+  projectName: string;
+};
+
+/**
+ * 项目随记·独立一列(2026-12-07 用户三改定稿——「随记跟孵化分开,做单独的一列」;
+ * 同日四改:与驿站/决策流三列**等分**;五改:自带录入输入框,与孵化采集框彻底拆清
+ * ——「随记也是单独的输入框,不用放孵化里面」,列表在上、输入框在下):指挥台
+ * 第四栏。refreshKey = 父层 snapshot 引用(fetchSnapshot 后必新)驱动重拉——列内
+ * 增删只自刷不回调 onChanged,防止「重拉→onChanged→snapshot→再重拉」死循环
+ * (增删后端会 emit conductor-event → 父层防抖 refetch → refreshKey 变 → 本列
+ * 再拉一次,链路收敛无环)。其余录入入口:AI 输入框 `/note`、输入框 📝 钮。
+ */
+export function NotesColumn({
+  refreshKey,
+  projects,
+}: {
+  refreshKey: unknown;
+  projects: { id: string; name: string }[];
+}) {
+  const [notes, setNotes] = useState<ProjectNoteItem[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  /** 录入(2026-12-07 五改):文本 + 项目(随记必须挂项目,git 上下文按项目根采集)。 */
+  const [text, setText] = useState("");
+  const [noteProjectId, setNoteProjectId] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const reload = () => {
+    invoke<ProjectNoteItem[]>("list_project_notes", { projectId: null })
+      .then(setNotes)
+      .catch((e) => setError(String(e)));
+  };
+
+  useEffect(() => {
+    reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshKey]);
+
+  /** 存随记:后端自动采集该项目 git 分支+最近提交;成功清文本并自拉列表。 */
+  const saveNote = async () => {
+    const t = text.trim();
+    if (!t || !noteProjectId || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const note = await invoke<{ gitBranch: string | null; gitCommit: string | null }>("add_project_note", {
+        projectId: noteProjectId,
+        text: t,
+        source: "conductor-notes",
+      });
+      setText("");
+      reload();
+      const ctx = [note.gitBranch, note.gitCommit].filter(Boolean).join(" · ");
+      setError(null);
+      setNotice(`已记录${ctx ? `(${ctx})` : ""}`);
+    } catch (e) {
+      setError(String(e).replace(/^Error\b:?\s*/i, ""));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const count = notes?.length ?? 0;
+  return (
+    <section className="mx-chip flex min-h-[300px] min-w-0 flex-1 flex-col border border-[var(--mx-border)] bg-[var(--mx-editor-bg)] max-lg:h-[280px] max-lg:shrink-0">
+      {/* 头行(仿 PanelHeader 同款:accent 图标+标题+badge+右侧提示,h-9 hairline 分割)。 */}
+      <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-[var(--mx-border)] bg-[var(--mx-surface-2)] px-2.5 text-[11px] font-medium text-[var(--mx-muted)]">
+        <span className="shrink-0" aria-hidden>
+          📝
+        </span>
+        <span className="shrink-0 text-[var(--mx-text)]">项目随记</span>
+        {count > 0 && (
+          <span className="rounded-full bg-[var(--mx-hover-bg)] px-1.5 text-[10px] leading-4 tabular-nums">{count}</span>
+        )}
+        <span className="ml-auto truncate text-[10px] font-normal opacity-70">/note 或下方输入框录入</span>
+      </div>
+      {/* 列表(上):时间倒序全项目,独立滚动。 */}
+      <div className="mx-scroll-pretty min-h-0 flex-1 overflow-y-auto p-1.5">
+        {error && <div className="px-1 py-2 text-[11px] text-[#ef4444]">{error}</div>}
+        {notice && !error && (
+          <div className="mx-chip mb-1.5 flex items-center gap-1 bg-[var(--mx-accent-soft)] px-2 py-1 text-[10px] text-[var(--mx-accent)]">
+            <span className="min-w-0 flex-1 truncate">{notice}</span>
+            <button type="button" onClick={() => setNotice(null)} className="shrink-0 cursor-pointer opacity-70 hover:opacity-100" aria-label="dismiss">
+              ✕
+            </button>
+          </div>
+        )}
+        {!error && !notes ? (
+          <div className="px-1 py-2 text-[11px] text-[var(--mx-muted)] opacity-70">加载中…</div>
+        ) : notes?.length === 0 ? (
+          <div className="px-1 py-2 text-[11px] leading-5 text-[var(--mx-muted)] opacity-70">
+            还没有随记。在下方选项目写下想法,或 AI 输入框 `/note 内容`。
+          </div>
+        ) : (
+          // 列表式条目(2026-12-07 十一改,用户:「卡片感觉不用这么强,列表的展现方式
+          // 更优雅」):无边框无底色,hairline 细分隔,hover 微亮;删除钮 hover 显现。
+          <ul>
+            {(notes ?? []).map((n) => (
+              <li
+                key={n.id}
+                className="group relative border-b border-[var(--mx-border-soft)] px-2 py-2 transition-colors last:border-b-0 hover:bg-[var(--mx-hover-bg)]"
+              >
+                <div className="flex items-center gap-1.5 text-[10px] text-[var(--mx-faint)]">
+                  {/* 标签彩色区分(2026-12-07 十二改):项目=金 pill / 分支=紫 pill /
+                      commit hash=蓝 mono pill;时间纯文字弱化。色全走主题 token。 */}
+                  <span
+                    className="max-w-[45%] shrink-0 truncate rounded bg-[var(--mx-accent-soft)] px-1.5 py-px font-medium text-[var(--mx-accent-bright)]"
+                    title={n.projectName}
+                  >
+                    {n.projectName}
+                  </span>
+                  <span className="min-w-0 truncate" title={new Date(n.createdMs).toLocaleString()}>
+                    {new Date(n.createdMs).toLocaleString()}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      invoke("remove_project_note", { projectId: n.projectId, noteId: n.id })
+                        .then(reload)
+                        .catch((e) => setError(String(e)));
+                    }}
+                    className="ml-auto shrink-0 cursor-pointer text-[var(--mx-muted)] opacity-0 transition-opacity hover:text-[var(--mx-danger)] focus:opacity-100 group-hover:opacity-100"
+                    aria-label="delete note"
+                  >
+                    ✕
+                  </button>
+                </div>
+                <div className="mt-1 whitespace-pre-wrap break-words text-xs leading-5 text-[var(--mx-text)]">{n.text}</div>
+                {n.gitBranch && (
+                  <div className="mt-1 flex min-w-0 flex-wrap items-center gap-1 text-[10px]" title={n.gitCommit ?? undefined}>
+                    <span className="shrink-0 truncate rounded bg-[var(--mx-violet-soft)] px-1.5 py-px text-[var(--mx-violet)]">
+                      ⎇{n.gitBranch}
+                    </span>
+                    {n.gitCommit && (
+                      <>
+                        <span className="shrink-0 rounded bg-[var(--mx-info-soft)] px-1.5 py-px font-mono text-[var(--mx-info)]">
+                          {n.gitCommit.split(" ")[0] ?? n.gitCommit}
+                        </span>
+                        <span className="min-w-0 truncate text-[var(--mx-faint)]">
+                          {n.gitCommit.split(" ").slice(1).join(" ")}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+      {/* 录入(下,2026-12-07 五改;六改 AI pane 化;十一改:融入列内——去独立底色条,
+          仅 hairline 分隔,输入卡直接坐在列底):textarea + 框内底部选项行(项目下拉)
+          + 铅笔 icon 存钮(悬浮提示);Ctrl+Enter 存。与孵化采集框完全独立。 */}
+      <div className="shrink-0 border-t border-[var(--mx-border-soft)] p-1.5">
+        {/* 输入卡正常底 card-bg(同 QuickDispatch,2026-12-07 九改:行深框凸);min-h 136px
+            与孵化采集框整体等高(2026-12-07 用户:「整个底部消息框高度一致」),textarea
+            flex-1 吸余、底行 mt-auto 贴底——两卡分界线位置对齐。 */}
+        <div className="mx-chip flex min-h-[136px] flex-col rounded-[var(--mx-radius-lg)] border border-[var(--mx-border)] bg-[var(--mx-card-bg)] px-2 py-1.5 text-xs focus-within:border-[var(--mx-accent)]">
+          <textarea
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void saveNote();
+              }
+            }}
+            rows={2}
+            placeholder="想法/设计速记…(自动带 git 分支+最近提交)"
+            className="mb-1.5 min-h-[3rem] w-full flex-1 resize-y bg-transparent leading-5 outline-none placeholder:text-[var(--mx-muted)]"
+          />
+          <div className="mt-auto flex items-center gap-1.5 border-t border-[var(--mx-border)] pt-1.5">
+            <select
+              value={noteProjectId}
+              onChange={(e) => setNoteProjectId(e.target.value)}
+              className="mx-chip h-6 min-w-0 flex-1 cursor-pointer bg-[var(--mx-hover-bg)] px-1.5 text-[11px] text-[var(--mx-text)] outline-none"
+              aria-label="随记挂到哪个项目"
+              title="随记挂到哪个项目(git 分支/最近提交按项目根采集)"
+            >
+              <option value="">选项目</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={!text.trim() || !noteProjectId || saving}
+              title={!noteProjectId ? "先选项目(随记挂项目,自动采集 git 上下文)" : "存为项目随记(Ctrl+Enter)"}
+              aria-label="存随记"
+              onClick={() => void saveNote()}
+              className="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-[var(--mx-accent-soft)] text-[var(--mx-accent)] transition-colors hover:bg-[var(--mx-hover-bg)] disabled:cursor-not-allowed disabled:opacity-30"
+            >
+              {/* 铅笔(与 AI pane 📝 随记钮同款图形)。 */}
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="M12 20h9" />
+                <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
   );
 }

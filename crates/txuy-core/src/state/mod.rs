@@ -101,6 +101,27 @@ pub struct ProjectRecord {
     /// tabId 指向 pane tree 中的 worker tab;关 tab 后记录仍保留(tabId 置 None,可重新挂)。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fleet_workers: Vec<FleetWorkerData>,
+    /// 项目随记(2026-12-07 用户需求):随时记录对项目的想法/设计,自动带 git 上下文
+    /// (分支+最近提交),方便后续设计展开。倒序展示由前端排;空 Vec 不写盘(同上先例)。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_notes: Vec<ProjectNote>,
+}
+
+/// 一条项目随记:内容 + 录入时刻的自动上下文(git 分支/最近提交,采集失败为 None)。
+///
+/// `source` 记录录入入口("composer-slash" / "conductor" / ...)——统计哪个入口在用。
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectNote {
+    pub id: String,
+    pub created_ms: u128,
+    pub text: String,
+    /// 录入时项目所在 git 分支(非 git 仓库/读取失败 None)。
+    pub git_branch: Option<String>,
+    /// 录入时最近一次提交摘要(`git log -1 --pretty=format:%h %s`)。
+    pub git_commit: Option<String>,
+    /// 录入入口标识。
+    pub source: String,
 }
 
 /// 单个 Fleet Worker 的持久化记录(身份层,不含运行时状态)。

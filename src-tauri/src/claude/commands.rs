@@ -462,6 +462,22 @@ pub struct ToolResultPayload {
     pub is_error: bool,
 }
 
+/// pane 输入框附件(2026-11-26 用户:「文件选取+拖拽,限制 3 个,缩略图展示」)。前端
+/// `PaneAttachment` 同形(camelCase);图片走 base64 image block(对齐 Messages API content
+/// 数组,stream-json stdin 同构),非图片把路径追加进 prompt 文本(CLI 自己 Read)。
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentInput {
+    pub path: String,
+    pub name: String,
+    pub is_image: bool,
+    /// 图片 MIME(缺省按 png 兜底;仅 is_image 有意义)。
+    pub media_type: Option<String>,
+}
+
+/// 附件上限(与前端 usePaneAttachments max=3 同口径;后端防御性再截一次)。
+pub const ATTACHMENTS_MAX: usize = 3;
+
 #[tauri::command]
 pub async fn send_claude_message(
     app: AppHandle,
@@ -469,6 +485,7 @@ pub async fn send_claude_message(
     project_id: String,
     tab_id: String,
     prompt: String,
+    attachments: Option<Vec<AttachmentInput>>,
     tool_result: Option<ToolResultPayload>,
     // 手机经中继发来的消息:`Some(id)` = 写完 stdin 后补发一条 user 事件(带该 id),
     // 桌面端才看得见「手机问的那句话」。桌面 transport 传 None——它已在前端
@@ -520,6 +537,9 @@ pub async fn send_claude_message(
 
     // 2) 构造 stream-json user 消息行(实测格式):普通 prompt -> text block;tool_result ->
     //    tool_result block(批准/拒绝被拒工具的原地回传,tool_use_id 配对)。
+    //    附件(2026-11-26):非图片先把 `[附件] path` 追加进文本(构造在 text block 之前);
+    //    图片在 text block 后按序追加 base64 image block(对齐 Messages API content 数组,
+    //    stream-json stdin 同构)。附件与 tool_result 互斥(前端不会同时发)。
     let line = if let Some(tr) = &tool_result {
         serde_json::json!({
             "type": "user",
@@ -531,9 +551,36 @@ pub async fn send_claude_message(
             }]}
         })
     } else {
+        let mut text = prompt.clone();
+        let mut content: Vec<serde_json::Value> = Vec::new();
+        for a in attachments.iter().flat_map(|v| v.iter()).take(ATTACHMENTS_MAX) {
+            if a.is_image {
+                let bytes = std::fs::read(&a.path).map_err(|e| {
+                    // 读文件失败直接报错不上写残缺消息(前端 invoke Err,消息未发出可重试)。
+                    format!("读取附件 {} 失败: {e}", a.name)
+                })?;
+                use base64::Engine as _;
+                let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                let media = a
+                    .media_type
+                    .clone()
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| "image/png".to_string());
+                content.push(serde_json::json!({
+                    "type": "image",
+                    "source": { "type": "base64", "media_type": media, "data": data }
+                }));
+            } else {
+                text.push_str(&format!("\n[附件] {}", a.path));
+            }
+        }
+        // 纯图片无文本时不发空 text block(API 会拒空字符串;content 至少有 image)。
+        if !text.trim().is_empty() {
+            content.insert(0, serde_json::json!({ "type": "text", "text": text }));
+        }
         serde_json::json!({
             "type": "user",
-            "message": { "role": "user", "content": [{ "type": "text", "text": &prompt }] }
+            "message": { "role": "user", "content": content }
         })
     }
     .to_string()
@@ -1181,18 +1228,7 @@ pub(super) fn kill_child_tree(child: &mut std::process::Child) {
         // child.id() 返回 u32 pid(进程已死也返回历史值)。taskkill 找不到 pid 时进程多半已退,
         // status() 返回 Ok(非 0),不 fallback,由末尾 wait() 收尸;仅 taskkill spawn 失败才 fallback。
         let pid = child.id();
-        let killed = match command_no_window("taskkill.exe")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status() {
-            Ok(_) => true,
-            Err(e) => {
-                log::warn!("kill_child_tree: taskkill failed for pid {pid}, fallback to child.kill: {e}");
-                false
-            }
-        };
+        let killed = taskkill_tree_bounded(pid);
         if !killed {
             let _ = child.kill();
         }
@@ -1201,7 +1237,66 @@ pub(super) fn kill_child_tree(child: &mut std::process::Child) {
     {
         let _ = child.kill();
     }
-    let _ = child.wait();
+    wait_bounded(child, "kill_child_tree");
+}
+
+/// 单进程杀树的有界等待上限:taskkill 自身 5s / 收尸 3s。
+/// 背景(2026-12-02 整机死挂 ×2,均在 txuyStudio 重启时刻,Kernel-Power 41 + EventLog 6008
+/// 实证,无资源耗尽事件 = 内核级停摆):退出回收是串行 kill 链,旧实现 taskkill .status()
+/// + child.wait() 双双无限等——任一子进程被安全引擎内核过滤(深信服/翼界/Defender,每笔
+/// 进程事件过内核)卡在「杀不死」态,整条退出链停摆,叠加新实例启动的进程风暴 = 整机冻结。
+/// 有界后:单进程回收失败只损失该进程(孤儿由下次启动/退出兜底),退出链恒可数秒走完。
+const TASKKILL_WAIT_MS: u64 = 5_000;
+const REAP_WAIT_MS: u64 = 3_000;
+
+/// 有界 taskkill:spawn 后 try_wait 轮询,超时杀 taskkill 自身放弃(树可能残留,
+/// 由调用方 fallback child.kill() 与下次退出兜底)。
+pub(super) fn taskkill_tree_bounded(pid: u32) -> bool {
+    match command_no_window("taskkill.exe")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut tk) => {
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(TASKKILL_WAIT_MS);
+            loop {
+                match tk.try_wait() {
+                    Ok(Some(_)) => return true,
+                    Ok(None) if std::time::Instant::now() >= deadline => {
+                        log::warn!("kill_child_tree: taskkill stalled (>5s) for pid {pid}, abandoning taskkill");
+                        let _ = tk.kill();
+                        return false;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                    Err(_) => return false,
+                }
+            }
+        }
+        Err(e) => {
+            log::warn!("kill_child_tree: taskkill spawn failed for pid {pid}: {e}");
+            false
+        }
+    }
+}
+
+/// 有界收尸:try_wait 轮询上限;进程卡在不可收尸态(杀不掉)时放弃等待,不再无限阻塞退出链。
+pub(super) fn wait_bounded(child: &mut std::process::Child, tag: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(REAP_WAIT_MS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let pid = child.id();
+                log::warn!("{tag}: child pid {pid} unreapable (>3s), leaking it");
+                return;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => return,
+        }
+    }
 }
 
 /// 读循环:逐行读 claude 长进程 stdout,解析 stream-json,分类 emit `claude-event`。

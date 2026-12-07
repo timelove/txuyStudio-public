@@ -164,25 +164,55 @@ pub fn lexical_normalize(p: &std::path::Path) -> std::path::PathBuf {
 /// 孙进程残留系统)。`taskkill /F /T /PID` 杀整棵树根治;taskkill spawn 失败回退 child.kill
 /// (语义不劣于现状)。portable-pty 的 trait Child 与 std::process::Child 不同型,故独立于
 /// claude 模块的 kill_child_tree 实现同逻辑。
+///
+/// **有界等待(2026-12-02 整机死挂 ×2 修复)**:taskkill 改 spawn + try_wait 轮询(5s 上限),
+/// 收尸 wait() 改 try_wait 轮询(3s 上限)——任一进程被安全引擎内核过滤(每笔进程事件过内核)
+/// 卡在「杀不死/不可收尸」态时,退出回收链(串行逐会话杀)不再无限阻塞:旧实现一个卡死进程
+/// 就冻结整条退出链,叠加新实例启动进程风暴 = 内核级整机停摆(Kernel-Power 41 实证)。
+/// 单进程回收失败只损失该进程(孤儿由下次启动兜底)。
+const TASKKILL_WAIT_MS: u64 = 5_000;
+const REAP_WAIT_MS: u64 = 3_000;
+
 pub fn kill_pty_child_tree(child: &mut Box<dyn portable_pty::Child + Send + Sync>) {
     #[cfg(windows)]
     {
         // process_id() 返回 u32(进程已死也返回历史值);taskkill 找不到 pid 时说明已退,
-        // status() 返回 Ok(非 0),不 fallback,由末尾 wait() 收尸。
+        // 不 fallback,由末尾有界收尸兜底;仅 taskkill spawn 失败才 fallback child.kill。
         let killed = match child.process_id() {
-            Some(pid) => match command_no_window("taskkill.exe")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-            {
-                Ok(_) => true,
-                Err(e) => {
-                    log::warn!("kill_pty_child_tree: taskkill failed for pid {pid}, fallback: {e}");
-                    false
+            Some(pid) => {
+                match command_no_window("taskkill.exe")
+                    .args(["/F", "/T", "/PID", &pid.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    Ok(mut tk) => {
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_millis(TASKKILL_WAIT_MS);
+                        loop {
+                            match tk.try_wait() {
+                                Ok(Some(_)) => {
+                                    break true;
+                                }
+                                Ok(None) if std::time::Instant::now() >= deadline => {
+                                    log::warn!("kill_pty_child_tree: taskkill stalled (>5s) for pid {pid}, abandoning taskkill");
+                                    let _ = tk.kill();
+                                    break false;
+                                }
+                                Ok(None) => {
+                                    std::thread::sleep(std::time::Duration::from_millis(50))
+                                }
+                                Err(_) => break false,
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("kill_pty_child_tree: taskkill spawn failed for pid {pid}, fallback: {e}");
+                        false
+                    }
                 }
-            },
+            }
             None => false,
         };
         if !killed {
@@ -193,5 +223,18 @@ pub fn kill_pty_child_tree(child: &mut Box<dyn portable_pty::Child + Send + Sync
     {
         let _ = child.kill();
     }
-    let _ = child.wait();
+    // 有界收尸:进程卡在不可收尸态时放弃等待(孤儿),不阻塞退出链。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(REAP_WAIT_MS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let pid = child.process_id().map(|p| p.to_string()).unwrap_or_default();
+                log::warn!("kill_pty_child_tree: child pid {pid} unreapable (>3s), leaking it");
+                return;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => return,
+        }
+    }
 }

@@ -259,7 +259,7 @@ function ProjectCard({
 
   return (
     <li
-      className="mx-chip mx-rise-in relative flex flex-col gap-1 border border-[var(--mx-border)] bg-[var(--mx-surface-soft)] px-2 py-1.5"
+      className="mx-chip mx-rise-in relative flex flex-col gap-1 border border-[var(--mx-border)] bg-[var(--mx-card-inner)] px-2 py-1.5"
       style={{ animationDelay: `${index * 45}ms` }}
     >
       {energized && (

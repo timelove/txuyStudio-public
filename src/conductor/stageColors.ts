@@ -52,17 +52,3 @@ export const CAT_COLORS: Record<ToolCat, string> = {
 export function toolColor(tool: string): string {
   return CAT_COLORS[toolCat(tool)];
 }
-
-/** XP 权重:动手比动眼值钱,派生(子任务)最值钱。 */
-export function beatWeight(tool: string): number {
-  switch (toolCat(tool)) {
-    case "write":
-      return 2;
-    case "exec":
-      return 2;
-    case "spawn":
-      return 3;
-    default:
-      return 1;
-  }
-}

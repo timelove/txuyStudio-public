@@ -43,9 +43,9 @@ use pty::PtyRegistry;
 use shell_run::commands::{kill_shell_command, run_shell_command};
 use shell_run::ShellRunRegistry;
 use state::commands::{
-    add_claude_allowed_tool, close_project, hydrate_window, open_project, open_recent_project,
-    remove_recent_project, save_pane_tree, save_window_bounds, set_active_project, set_locale,
-    set_terminal_font_size, set_theme,
+    add_claude_allowed_tool, add_project_note, close_project, hydrate_window, list_project_notes,
+    open_project, open_recent_project, remove_project_note, remove_recent_project, save_pane_tree,
+    save_window_bounds, set_active_project, set_locale, set_terminal_font_size, set_theme,
 };
 use system::commands::{
     check_cli_update, check_commands_installed, check_dev_environment, delete_ai_cli_session,
@@ -54,6 +54,7 @@ use system::commands::{
     reveal_in_folder,
     list_request_log,
 };
+use system::ides::{detect_ides, open_in_ide};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
@@ -547,6 +548,10 @@ pub fn run() {
             // 最近项目历史(+ 菜单「历史项目」恢复/删除)
             open_recent_project,
             remove_recent_project,
+            // 项目随记(2026-12-07:想法/设计速记,自动带 git 分支+最近提交上下文)
+            add_project_note,
+            list_project_notes,
+            remove_project_note,
             set_locale,
             set_terminal_font_size,
             set_theme,
@@ -578,9 +583,16 @@ pub fn run() {
             conductor::commands::save_stage_window_bounds,
             // Conductor P1:驿站(增/路由/投递/移除)+ 决策卡三动作 + 大脑手动触发 + 配置读写
             conductor::commands::conductor_inbox_add,
+            // pane 直投孵化(2026-11-26):输入框一键排队 + 只读列表(取消复用 inbox_remove)
+            conductor::commands::conductor_inbox_incubate,
+            conductor::commands::conductor_inbox_pending_for,
             conductor::commands::conductor_inbox_route,
             conductor::commands::conductor_inbox_dispatch,
             conductor::commands::conductor_inbox_requeue,
+            // 编辑孵化条目(2026-12-07:未投出的 Pending/Queued 可改文案/目标)
+            conductor::commands::conductor_inbox_update,
+            // 手动排序孵化条目(2026-12-07:堆栈执行顺序手动调整,投递链顶部优先)
+            conductor::commands::conductor_inbox_move,
             conductor::commands::conductor_inbox_set_repeat,
             conductor::commands::conductor_inbox_remove,
             conductor::commands::conductor_decision_respond,
@@ -613,6 +625,7 @@ pub fn run() {
             get_git_branch,
             check_cli_update,
             check_commands_installed,
+            detect_ides, open_in_ide,
             list_ai_cli_providers,
             list_ai_cli_sessions,
             list_usage_rollups,

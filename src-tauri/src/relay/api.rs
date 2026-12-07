@@ -83,6 +83,10 @@ async fn run_method(app: &AppHandle, method: &str, params: &Value) -> Result<Val
         "chat.digest" => chat_digest(app).await,
         "chat.send" => chat_send(app, params).await,
         "chat.interrupt" => chat_interrupt(app, params).await,
+        // 「继续之前的任务」(2026-12-07 桌面端询问卡的远端同款动作):拉本 cwd 最近一条
+        // claude 历史会话,kill 现进程 + --resume 拉起。断线恢复场景用 chat.command
+        // restart(续接当前会话);本命令换的是「上一条」历史(排除本 tab 已占用 sid)。
+        "chat.resumeLatest" => chat_resume_latest(app, params).await,
         // 停止单个后台任务(claude 专属;control_request stop_task 零延迟直停,手机与桌面
         // 同一条代码路径)。codex 协议无单任务 stop(thread/turn 级只有 turn/interrupt)。
         "chat.stopTask" => chat_stop_task(app, params).await,
@@ -129,6 +133,13 @@ async fn run_method(app: &AppHandle, method: &str, params: &Value) -> Result<Val
         "conductor.inbox.dispatch" => conductor_inbox_dispatch_remote(app, params).await,
         "conductor.decision.respond" => conductor_decision_respond_remote(app, params).await,
 
+        // 手机端 chat 页速记与孵化(2026-12-07 用户:「手机端的随记也对应上,以及孵化」):
+        // 随记存项目记录(git 分支/最近提交桌面端自动采集,与桌面 /note 同链);
+        // 孵化 = pane 直投同语义(Queued,等该会话空闲终态自动补投,不打断运行轮)。
+        // 写操作走 guard_write(与 chat.* 同档)。
+        "notes.add" => notes_add_remote(app, params).await,
+        "chat.incubate" => chat_incubate_remote(app, params).await,
+
         // AI pane 的快捷指令已由上方 `chat.command` 承担(会话动作语义)。协议文档里的
         // `commands.run{tabId,text}` 是「往 shell 敲命令」,v1 明确不做远程输入(见 pty.tail
         // 注释三条理由),`quickCommands.*` 的自定义指令库也留到后续 —— 继续显式回错。
@@ -149,7 +160,7 @@ async fn run_method(app: &AppHandle, method: &str, params: &Value) -> Result<Val
 fn conductor_snapshot_readonly(app: &AppHandle) -> Result<Value, String> {
     use crate::conductor::{attention_count, ConductorState};
     let conductor = app.state::<ConductorState>();
-    let (attention, sessions, inbox, plans, auto_approvals, decisions, tool_beats, stage_xp) = {
+    let (attention, sessions, inbox, plans, auto_approvals, decisions, tool_beats) = {
         let data = conductor
             .0
             .lock()
@@ -174,8 +185,7 @@ fn conductor_snapshot_readonly(app: &AppHandle) -> Result<Value, String> {
         let decisions: Vec<_> = data.decisions.iter().take(30).cloned().collect();
         // Agent 实况拍(2026-11-19,新的在前;记录化后与桌面快照同宽 80):手机端「实况」区数据源。
         let tool_beats: Vec<_> = data.tool_beats.iter().rev().take(80).cloned().collect();
-        let stage_xp = data.stage_xp;
-        (attention, sessions, inbox, plans, auto_approvals, decisions, tool_beats, stage_xp)
+        (attention, sessions, inbox, plans, auto_approvals, decisions, tool_beats)
     };
     // title 富化(锁外查 AppState,固定单向:conductor 锁 → state 锁不嵌套)。
     let mut names: HashMap<String, String> = HashMap::new();
@@ -211,7 +221,6 @@ fn conductor_snapshot_readonly(app: &AppHandle) -> Result<Value, String> {
         "autoApprovals": serde_json::to_value(&auto_approvals).unwrap_or_default(),
         "decisions": serde_json::to_value(&decisions).unwrap_or_default(),
         "toolBeats": serde_json::to_value(&tool_beats).unwrap_or_default(),
-        "stageXp": stage_xp,
         "generatedMs": crate::conductor::now_ms(),
     }))
 }
@@ -255,6 +264,43 @@ async fn conductor_inbox_add_remote(app: &AppHandle, params: &Value) -> Result<V
         .await?;
     }
     Ok(json!({ "id": item.id, "dispatched": true }))
+}
+
+/// 手机端存项目随记(chat 页快捷面板):直调 `add_project_note` 本体——git 分支/
+/// 最近提交按项目根自动采集,source=companion。params: `{projectId, text}`。
+/// 返回 `{gitBranch, gitCommit}` 供 toast 展示采集到的上下文。
+async fn notes_add_remote(app: &AppHandle, params: &Value) -> Result<Value, String> {
+    guard_write(app)?;
+    let project_id = req_str(params, "projectId")?;
+    let text = req_str(params, "text")?;
+    let note = crate::state::commands::add_project_note(
+        app.clone(),
+        app.state::<crate::state::AppState>(),
+        project_id,
+        text,
+        Some("companion".to_string()),
+    )
+    .await?;
+    Ok(json!({ "gitBranch": note.git_branch, "gitCommit": note.git_commit }))
+}
+
+/// 手机端孵化当前输入(chat 页):直调 `conductor_inbox_incubate` 本体——单目标
+/// Queued,等该会话空闲终态(Finished/Idle)自动补投,与桌面输入框 🥚 同语义。
+/// params: `{projectId, tabId, text}`。
+async fn chat_incubate_remote(app: &AppHandle, params: &Value) -> Result<Value, String> {
+    guard_write(app)?;
+    let project_id = req_str(params, "projectId")?;
+    let tab_id = req_str(params, "tabId")?;
+    let text = req_str(params, "text")?;
+    let item = crate::conductor::commands::conductor_inbox_incubate(
+        app.clone(),
+        app.state::<crate::conductor::ConductorState>(),
+        text,
+        project_id,
+        tab_id,
+    )
+    .await?;
+    Ok(json!({ "id": item.id }))
 }
 
 /// 手机投递已有驿站条目(重投/排队补发):直调 `conductor_inbox_dispatch` 本体。
@@ -867,6 +913,7 @@ async fn chat_send(app: &AppHandle, params: &Value) -> Result<Value, String> {
             project_id,
             tab_id,
             text,
+            None, // attachments:手机端不传附件
             None,                    // tool_result
             Some(message_id.clone()), // 回显给桌面端
             None, // human_touch:手机发送 = 人触达照登
@@ -905,6 +952,7 @@ async fn chat_send(app: &AppHandle, params: &Value) -> Result<Value, String> {
         tab_id,
         cwd,
         text,
+        None, // attachments:手机端不传附件
         sandbox,
         permission,
         model,
@@ -979,6 +1027,7 @@ async fn chat_command(app: &AppHandle, params: &Value) -> Result<Value, String> 
                 project_id,
                 tab_id,
                 format!("/{command}"),
+                None, // attachments:本地命令无附件
                 None,
                 None, // 回显给桌面端(本地命令无消息体)
                 None, // human_touch:手机操作 = 人触达照登
@@ -1208,6 +1257,84 @@ fn claude_started(app: &AppHandle, project_id: &str, tab_id: &str) -> bool {
         .and_then(|s| s.get(tab_id))
         .and_then(|s| s.child.lock().ok().map(|g| g.is_some()))
         .unwrap_or(false)
+}
+
+/// `chat.resumeLatest`:「继续之前的任务」(2026-12-07,桌面端 ClaudePane 询问卡的
+/// 远端同款动作)——扫本 cwd 最近一条 claude 历史会话(排除本 tab 已占用 sid),
+/// kill 现进程 + `--resume` 拉起。busy 拒(不打断进行中的轮,先停止再继续历史);
+/// 无可恢复历史返回 `resumed:false`(手机端按提示处理)。codex 每轮自动续接,不支持。
+async fn chat_resume_latest(app: &AppHandle, params: &Value) -> Result<Value, String> {
+    guard_write(app)?;
+    let project_id = req_str(params, "projectId")?;
+    let tab_id = req_str(params, "tabId")?;
+    let provider = provider_of(app, &project_id, &tab_id)
+        .ok_or_else(|| format!("tab {tab_id} is not an AI tab"))?;
+    if provider != "claude" {
+        return Err(
+            "resumeLatest is claude-only (codex 每轮自动续接 thread,无需显式恢复)".into(),
+        );
+    }
+    // busy 拒(同 restart_claude_with 语义:切会话前先停当前轮)。
+    {
+        let reg = app.state::<ClaudeRegistry>();
+        let guard = reg.by_project.lock();
+        if let Ok(by_project) = guard {
+            if let Some(session) = by_project.get(&project_id).and_then(|s| s.get(&tab_id)) {
+                if let Ok(st) = session.status.lock() {
+                    if matches!(
+                        *st,
+                        crate::claude::ClaudeStatus::Running | crate::claude::ClaudeStatus::Compacting
+                    ) {
+                        return Err("claude is busy: stop the current turn before resuming another session".into());
+                    }
+                }
+            }
+        }
+    }
+    // 扫历史:cwd 匹配 + lastAt 最新 + 排除本 tab 当前 sid(live > AppState 持久化,
+    // claude_session_id helper 同源)。cwd 比较:小写 + 去 \\?\ 前缀(与前端
+    // normalizeCwdForCompare 同口径的 Rust 版,容忍 jsonl 写入形态差异)。
+    let cwd = project_root(app, &project_id);
+    let current_sid = claude_session_id(app, &project_id, &tab_id);
+    let scan_root = cwd.clone().unwrap_or_else(|| fallback_root(app));
+    let sessions = list_ai_cli_sessions(scan_root, "claude".into()).await?;
+    let norm = |s: &str| s.trim_start_matches(r"\\?\").to_ascii_lowercase();
+    let target = cwd.as_deref().and_then(|c| {
+        let key = norm(c);
+        sessions
+            .iter()
+            .filter(|it| {
+                it.cwd.as_deref().map(|w| norm(w)).as_deref() == Some(key.as_str())
+                    && Some(it.session_id.as_str()) != current_sid.as_deref()
+            })
+            .max_by(|a, b| (a.last_at.as_deref().unwrap_or("")).cmp(b.last_at.as_deref().unwrap_or("")))
+    });
+    let Some(top) = target else {
+        return Ok(json!({ "resumed": false }));
+    };
+    let sid = top.session_id.clone();
+    let title = top.title.clone().unwrap_or_default();
+    let message_count = top.message_count;
+    // kill 现进程(若有) + 显式 resume 目标历史(start 内部幂等 kill;
+    // 启动参数保留原 cwd,mode/effort/model 走默认——手机端无 per-tab 覆盖概念)。
+    let cwd_for_start = cwd.clone();
+    crate::claude::commands::start_claude_session(
+        app.clone(),
+        app.state::<ClaudeRegistry>(),
+        app.state::<AppState>(),
+        project_id,
+        tab_id,
+        cwd_for_start,
+        None,                    // permission_mode:默认 acceptEdits
+        None,                    // allowed_tools:用项目持久化 allowlist
+        Some(sid.clone()),       // resume_session_id:显式换到目标历史
+        None,                    // effort
+        None,                    // model
+        None,                    // add_dirs
+        None,                    // settings_env:手机端走全局
+    )
+    .await?;
+    Ok(json!({ "resumed": true, "sessionId": sid, "title": title, "messageCount": message_count }))
 }
 
 /// `chat.interrupt`:打断当前轮。

@@ -30,7 +30,7 @@ import type {
   ConductorSnapshot,
   InboxTarget,
 } from "../domain/conductor";
-import { QuickDispatch, InboxList, type QuickDraft } from "./InboxPanel";
+import { QuickDispatch, InboxList, NotesColumn, type QuickDraft } from "./InboxPanel";
 import { DecisionPanel } from "./DecisionPanel";
 import { ProjectPulseStrip } from "./ProjectPulsePanel";
 import { SettingsPanel } from "./SettingsPanel";
@@ -199,7 +199,7 @@ export function ConductorShell() {
       {/* 自绘标题栏(decorations:false):整行可拖;右侧 ⚙ 设置 + ✕ = 隐藏(后端拦截 close 转 hide)。 */}
       <header
         data-tauri-drag-region
-        className="flex h-[length:var(--mx-titlebar-h)] shrink-0 select-none items-center gap-2 bg-[var(--mx-surface-soft)] px-3"
+        className="flex h-[length:var(--mx-titlebar-h)] shrink-0 select-none items-center gap-2 bg-[var(--mx-surface-2)] px-3"
       >
         <span className="text-[length:var(--mx-ui-fs)] font-[760] tracking-[0.02em]">
           {t("conductor.title")}
@@ -233,7 +233,7 @@ export function ConductorShell() {
             aria-label={t("conductor.settings.openLabel")}
             title={t("conductor.settings.openLabel")}
             onClick={() => setSettingsOpen(true)}
-            className="mx-chip flex h-[length:var(--mx-tab-h)] w-[length:var(--mx-tab-h)] cursor-pointer items-center justify-center bg-[var(--mx-surface-soft)] text-[var(--mx-muted)] hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
+            className="mx-chip flex h-[length:var(--mx-tab-h)] w-[length:var(--mx-tab-h)] cursor-pointer items-center justify-center bg-[var(--mx-surface-2)] text-[var(--mx-muted)] hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
               <circle cx="12" cy="12" r="3" />
@@ -248,7 +248,7 @@ export function ConductorShell() {
               // close 走后端 CloseRequested → prevent_close + hide(语义集中在后端)。
               getCurrentWindow().close().catch(() => {});
             }}
-            className="mx-chip flex h-[length:var(--mx-tab-h)] w-[length:var(--mx-tab-h)] cursor-pointer items-center justify-center bg-[var(--mx-surface-soft)] text-[var(--mx-muted)] hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
+            className="mx-chip flex h-[length:var(--mx-tab-h)] w-[length:var(--mx-tab-h)] cursor-pointer items-center justify-center bg-[var(--mx-surface-2)] text-[var(--mx-muted)] hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
           >
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
               <path d="M6 6l12 12M18 6L6 18" />
@@ -257,16 +257,17 @@ export function ConductorShell() {
         </div>
       </header>
 
-      {/* 三栏面板(v2.4 布局;2026-11-19 三轮调整后定稿回卡片式,用户:「恢复到卡片
-          设计」——轻编辑风试用一日被否):项目动态紧凑列(压缩自 20% 卡片栏,腾空间
-          给驿站/决策流) | 驿站(采集+投递,整高) | 决策流。每栏独立边框卡片+面板头;
+      {/* 四栏面板(v2.5,2026-12-07;同日定稿——孵化/随记/涌现流三列**等分**,
+          用户拍板放弃 232px 固定宽与 1.1 比例):
+          项目动态紧凑列(188px 固定) | 驿站(采集+投递) | 随记列 | 决策流。
+          三弹性列 flex-1 等分剩余宽度;每栏独立边框卡片+面板头;
           窄窗(<lg)纵向堆叠滚动兜底(堆叠时驿站仍排第一)。 */}
       <div className="mx-scroll-pretty flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3 py-2.5 lg:flex-row lg:overflow-hidden">
         {/* 左栏(上下两块,2026-11-19 定稿):上·项目动态紧凑列(原 20% 卡片栏压缩,
             腾空间给驿站/决策流)+ 下·代批流水(从决策流底部移来,占比 36%,用户:
             「放项目状态下面,这样感觉合理」)——决策流整栏让给卡片。 */}
         <div className="flex min-h-0 shrink-0 flex-col gap-2.5 max-lg:order-2 lg:w-[188px]">
-          <section className="mx-chip flex min-h-[200px] flex-1 flex-col border border-[var(--mx-border)] bg-[var(--mx-card-bg)]">
+          <section className="mx-chip flex min-h-[200px] flex-1 flex-col border border-[var(--mx-border)] bg-[var(--mx-editor-bg)]">
             <PanelHeader
               icon={
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
@@ -297,7 +298,7 @@ export function ConductorShell() {
               用户:「高度还是一点点」——max-h 是封顶不是占位,条目少时卡片仍塌着;
               改 h-[45%] 定高,空了也留着,条目多内滚)。 */}
           {approvals.length > 0 && (
-            <section className="mx-chip flex h-[45%] min-h-[120px] shrink-0 flex-col border border-[var(--mx-border)] bg-[var(--mx-card-bg)] max-lg:h-[260px]">
+            <section className="mx-chip flex h-[45%] min-h-[120px] shrink-0 flex-col border border-[var(--mx-border)] bg-[var(--mx-editor-bg)] max-lg:h-[260px]">
               <PanelHeader
                 icon={
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
@@ -322,8 +323,8 @@ export function ConductorShell() {
           )}
         </div>
 
-        {/* 中栏·驿站:采集框 + 任务列表(投递唯一出口),整列高度(动态列压缩后放宽)。 */}
-        <section className="mx-chip flex min-h-[300px] min-w-0 flex-1 flex-col border border-[var(--mx-border)] bg-[var(--mx-card-bg)] lg:max-w-[34%]">
+        {/* 中栏·驿站:采集框 + 任务列表(投递唯一出口),与随记列/决策流等分(1:1:1)。 */}
+        <section className="mx-chip flex min-h-[300px] min-w-0 flex-1 flex-col border border-[var(--mx-border)] bg-[var(--mx-editor-bg)]">
           <PanelHeader
             icon={
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
@@ -342,14 +343,7 @@ export function ConductorShell() {
             right={<span className="ml-auto truncate text-[10px] font-normal opacity-70">{t("conductor.quick.subtitle")}</span>}
           />
           <div className="flex min-h-0 flex-1 flex-col gap-2 p-2">
-            <QuickDispatch
-              draft={quick}
-              onDraftChange={setQuick}
-              sessions={snap?.sessions ?? []}
-              tabs={snap?.tabs ?? []}
-              projects={snap?.projects ?? []}
-              onChanged={() => void fetchSnapshot()}
-            />
+            {/* 列表在上(2026-12-07 用户:「孵化任务和随记的输入框也放到下面,列表在上」)。 */}
             <div className="min-h-0 flex-1">
               <InboxList
                 items={snap?.inbox ?? []}
@@ -361,11 +355,24 @@ export function ConductorShell() {
                 onChanged={() => void fetchSnapshot()}
               />
             </div>
+            {/* 采集框(下):写完存驿站/直发,列表就近可见。 */}
+            <QuickDispatch
+              draft={quick}
+              onDraftChange={setQuick}
+              sessions={snap?.sessions ?? []}
+              tabs={snap?.tabs ?? []}
+              projects={snap?.projects ?? []}
+              onChanged={() => void fetchSnapshot()}
+            />
           </div>
         </section>
 
-        {/* 右栏·决策流:决策卡(建议/提问/派活/记忆候选)+ 代批流水。 */}
-        <section className="mx-chip flex min-h-[300px] min-w-0 flex-1 flex-col border border-[var(--mx-border)] bg-[var(--mx-card-bg)]">
+        {/* 随记列(2026-12-07 独立成列,五改:自带录入输入框):refreshKey=snapshot 引用
+            (fetchSnapshot 后必新)驱动重拉;列内增删只自刷。 */}
+        <NotesColumn refreshKey={snap} projects={snap?.projects ?? []} />
+
+        {/* 右栏·决策流:决策卡(建议/提问/派活/记忆候选)+ 代批流水,与驿站/随记列等分。 */}
+        <section className="mx-chip flex min-h-[300px] min-w-0 flex-1 flex-col border border-[var(--mx-border)] bg-[var(--mx-editor-bg)]">
           <PanelHeader
             icon={
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
@@ -477,7 +484,7 @@ function PanelHeader({
   right?: ReactNode;
 }) {
   return (
-    <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-[var(--mx-border)] bg-[var(--mx-surface-soft)] px-2.5 text-[11px] font-medium text-[var(--mx-muted)]">
+    <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-[var(--mx-border)] bg-[var(--mx-surface-2)] px-2.5 text-[11px] font-medium text-[var(--mx-muted)]">
       <span className="shrink-0 text-[var(--mx-accent)]" aria-hidden>
         {icon}
       </span>

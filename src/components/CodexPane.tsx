@@ -59,8 +59,10 @@ import { classifyCommand } from "../lib/commandClassifier";
 import { Tabs, TabsList, TabsTrigger } from "./ui/Tabs";
 import { TabCloseIcon } from "./icons";
 import { filterSlashCommands, parseSlashInput, type SlashCommandDef } from "../domain/slashCommands";
+import { getModelHealthEntry, healthTooltip } from "../domain/modelHealth";
 import { splitStableTail, useThrottledValue } from "../domain/streamingMarkdown";
-import { useConductorAutoGhosts, useConductorRepeatBadge, useConductorVerdicts } from "../domain/conductor";
+import { useConductorAutoGhosts, useConductorRepeatBadge, useConductorVerdicts, useIncubator } from "../domain/conductor";
+import { attachmentThumbUrl, usePaneAttachments } from "../domain/paneAttachments";
 import { useCliUpdateHint } from "../domain/cliUpdate";
 import { SessionCwdContext } from "../domain/sessionCwd";
 import { PathAwareText } from "./PathAwareText";
@@ -134,6 +136,8 @@ type PermissionAsk = {
 
 type CodexPaneProps = {
   paneId: string;
+  /** 所属项目 id(孵化条目定位:targets = (projectId, activeTabId))。 */
+  projectId: string;
   sessions: WorkspaceSession[];
   activeTabId: string;
   /** 取该 pane 内某 tab 的 CodexTransport(池化,tab 生命周期内稳定)。 */
@@ -295,6 +299,7 @@ function QuickResumeLast({
 export function CodexPane(props: CodexPaneProps) {
   const {
     paneId,
+    projectId,
     sessions,
     activeTabId,
     getCodexTransport,
@@ -317,6 +322,9 @@ export function CodexPane(props: CodexPaneProps) {
   const statusFontPx = statusFontSize(fontSize);
   // 驿站循环 chip(按活动 tab 匹配)。
   const repeatBadge = useConductorRepeatBadge(activeTabId);
+  // pane 孵化器(2026-11-26):输入框一键排队消息,等会话空闲自动补投(不打断正在跑的轮次);
+  // 提示行显示排队条数,Popover 内逐条取消。
+  const incubator = useIncubator(projectId, activeTabId);
   // 指挥台代批判定(按 requestId=key 匹配)+ 宽限落定幽灵(2026-11-18 补 codex:
   // 此前倒计时/留痕只挂 ClaudePane,codex 审批卡没有宽限代批可视化)。
   const conductorVerdicts = useConductorVerdicts(activeTabId);
@@ -426,6 +434,9 @@ export function CodexPane(props: CodexPaneProps) {
   /** pane 内容区宽度 ≥ 阈值(TOOL_SIDEBAR_MIN_PANE_W)。 */
   const [paneWide, setPaneWide] = useState(false);
   const paneBoxRef = useRef<HTMLElement | null>(null);
+  // 输入框附件(2026-11-26):📎 选取 + 拖拽进 pane(≤3;图片缩略图,非图片文件名 chip)。
+  // 拖拽命中判定按 pane 根矩形(paneBoxRef),多 pane 并排各自判定互不抢。
+  const attach = usePaneAttachments(paneBoxRef);
   useEffect(() => {
     const el = paneBoxRef.current;
     if (!el) return;
@@ -874,7 +885,9 @@ export function CodexPane(props: CodexPaneProps) {
 
   const handleSend = useCallback(async () => {
     const text = input.trim();
-    if (!text) return;
+    // 空文本 + 无附件 = 无事可发;纯附件(零文字)允许发送(图片走 localImage)。
+    const outgoing = attach.attachments.length ? attach.attachments : undefined;
+    if (!text && !outgoing) return;
     setHistory((h) => {
       const filtered = h.filter((x) => x !== text);
       const next = [...filtered, text];
@@ -926,11 +939,13 @@ export function CodexPane(props: CodexPaneProps) {
       await transport.interrupt();
     }
     setInput("");
+    // 附件随本轮发出即清(重试链不重放附件——CLI 收到即消费,重放会重复投图)。
+    attach.clear();
     // 发送前立即贴底(与 ClaudePane 对齐):用户手动发消息后若已上滚看历史,强制滚到底
     // 看到自己的消息与回复,避免留在原视口(乐观插入 + transport.send 异步的时序抖动)。
     scrollToBottom();
-    void transport.send(text);
-  }, [activeTabId, input, busy, shellRunning, sessions, paneId, onCloseTab, scrollToBottom, slashCommands]);
+    void transport.send(text, { attachments: outgoing });
+  }, [activeTabId, input, busy, shellRunning, sessions, paneId, onCloseTab, scrollToBottom, slashCommands, attach]);
 
   // C6 重新发送:user 消息 ↻ 重跑同一轮。busy 时**先 await interrupt 再 send**(与 handleSend
   // 同语义:后端 busy 会拒新轮,不 await 会竞速丢消息);经 busyRef 读 busy(不进 deps——
@@ -1019,7 +1034,7 @@ export function CodexPane(props: CodexPaneProps) {
     [activeTabId],
   );
 
-  const canSend = !!input.trim() && !codexMissing && !shellRunning;
+  const canSend = (!!input.trim() || attach.attachments.length > 0) && !codexMissing && !shellRunning;
 
   // -- sandbox 策略:状态栏显示 + 切换 + Shift+Tab 循环(替代 claude 的 permission mode) --
   const [sandbox, setSandboxState] = useState<string>(() => getCodexTransport(activeTabId).getSandbox());
@@ -1369,7 +1384,7 @@ export function CodexPane(props: CodexPaneProps) {
   return (
     <article
       ref={paneBoxRef}
-      className={`grid h-full min-h-0 min-w-0 grid-rows-[length:var(--mx-paneheader-h)_1fr] overflow-hidden bg-[var(--mx-editor-bg)] ${className ?? ""}`}
+      className={`grid h-full min-h-0 min-w-0 grid-rows-[length:var(--mx-paneheader-h)_1fr] overflow-hidden bg-[var(--mx-editor-bg)] ${attach.dragOver ? "outline-2 outline-[var(--mx-accent)] outline-offset-[-2px]" : ""} ${className ?? ""}`}
       onMouseDown={() => onFocusPane?.(paneId)}
     >
       {/* header:tab 条 + 右侧按钮组。 */}
@@ -1706,6 +1721,13 @@ export function CodexPane(props: CodexPaneProps) {
                 </button>
               </div>
             )}
+            {/* 孵化排队徽标兜底落点(2026-11-26 位置优化):非 busy 且无状态行可挂时,右对齐
+                小 pill(排队条目此态罕见——空闲即补投,仅投递失败回滚等窗口)。 */}
+            {!busy && incubator.items.length > 0 && (
+              <div className="mb-1.5 flex justify-end">
+                <IncubatorBadge items={incubator.items} cancel={incubator.cancel} t={t} align="end" />
+              </div>
+            )}
             {busy && (
               <div
                 className="mb-1.5 flex items-center gap-2 px-1 text-[var(--mx-muted)]"
@@ -1722,6 +1744,9 @@ export function CodexPane(props: CodexPaneProps) {
                 <span className="tabular-nums text-[var(--mx-faint)]">
                   <ElapsedText start={turnStart} prefix="⏱ " />
                 </span>
+                {/* 孵化排队徽标(2026-11-26 位置优化):执行/思考状态行右侧小 pill,点开列表
+                    逐条取消——取代原全宽独立提示行。 */}
+                <IncubatorBadge items={incubator.items} cancel={incubator.cancel} t={t} align="end" />
               </div>
             )}
             {/* app-server 实时审批坞卡(2026-11-04 从弹窗改为输入框上方,对齐 claude
@@ -1880,7 +1905,49 @@ export function CodexPane(props: CodexPaneProps) {
               <Popover open={(atOpen && atMatches.length > 0) || (cmdOpen && cmdMatches.length > 0)}>
                 <PopoverAnchor asChild>
                   <div className="mx-chip flex flex-col rounded-[var(--mx-radius-lg)] border border-[var(--mx-border)] bg-[var(--mx-card-bg)] px-3 py-2 shadow-lg focus-within:border-[var(--mx-accent)]">
-                    <div className="flex items-end gap-2">
+                    {/* 附件条(2026-11-26):图片缩略图(asset 协议)/非图片文件名 chip,× 移除;
+                        随消息发送后整条消失。 */}
+                    {attach.attachments.length > 0 && (
+                      <div className="mb-1.5 flex flex-wrap gap-1.5 border-b border-[var(--mx-border)] pb-1.5">
+                        {attach.attachments.map((a) => {
+                          const thumb = attachmentThumbUrl(a);
+                          return (
+                            <div
+                              key={a.path}
+                              className="group/att relative flex items-center gap-1.5 rounded border border-[var(--mx-border)] bg-[var(--mx-surface)] px-1.5 py-1"
+                              title={a.path}
+                            >
+                              {thumb ? (
+                                <img
+                                  src={thumb}
+                                  alt={a.name}
+                                  className="h-10 w-10 shrink-0 rounded object-cover"
+                                  draggable={false}
+                                />
+                              ) : (
+                                <span className="grid h-6 w-6 shrink-0 place-items-center text-[var(--mx-faint)]" aria-hidden>
+                                  <IconFile />
+                                </span>
+                              )}
+                              {thumb ? null : (
+                                <span className="max-w-[120px] truncate text-[11px] text-[var(--mx-text)]">{a.name}</span>
+                              )}
+                              <button
+                                type="button"
+                                aria-label={t("codexpane.attachRemove")}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onClick={() => attach.remove(a.path)}
+                                className="grid h-4 w-4 shrink-0 place-items-center rounded-full bg-[var(--mx-border)] text-[10px] leading-none text-[var(--mx-text)] transition-colors hover:bg-[var(--mx-danger-bg)] hover:text-[var(--mx-danger)]"
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          );
+                        })}
+                        <span className="self-center text-[10px] text-[var(--mx-faint)]">{attach.attachments.length}/3</span>
+                      </div>
+                    )}
+                    <div className="flex items-end gap-1.5">
                     <div className="relative min-w-0 flex-1">
                       <textarea
                         ref={inputRef}
@@ -1993,13 +2060,44 @@ export function CodexPane(props: CodexPaneProps) {
                         style={{ fontSize, lineHeight: "1.5" }}
                       />
                     </div>
+                    {/* 附件按钮(2026-11-26):📎 选取文件(≤3,图片缩略图/文件名 chip);
+                        拖拽文件进 pane 同收入。满 3 个置灰。mb-1(4px) 中心线补偿(2026-12-07):
+                        items-end 底对齐下 28px 钮需 4px 底距中心才与 32px 主钮(mb-0.5,中心 18px)重合。 */}
+                    <button
+                      type="button"
+                      aria-label={t("codexpane.attach")}
+                      title={t("codexpane.attach")}
+                      disabled={attach.full}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={attach.pick}
+                      className="mb-1 grid h-7 w-7 shrink-0 place-items-center rounded-full text-[var(--mx-muted)] transition-colors hover:bg-[var(--mx-accent-soft)] hover:text-[var(--mx-accent)] disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[var(--mx-muted)]"
+                    >
+                      <IconPaperclip size={16} strokeWidth={2.25} />
+                    </button>
+                    {/* 孵化按钮(2026-11-26 收敛:仅 busy(执行中)时显示——空闲直接发送即可,
+                        排队无意义;busy 中点它 = 排队等空闲自动投,不打断正在跑的轮次。 */}
+                    {busy && input.trim() && (
+                      <button
+                        type="button"
+                        aria-label={t("codexpane.incubate")}
+                        title={t("codexpane.incubate")}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={async () => {
+                          const ok = await incubator.incubate(input);
+                          if (ok) setInput("");
+                        }}
+                        className="mb-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--mx-muted)] transition-colors hover:bg-[var(--mx-accent-soft)] hover:text-[var(--mx-accent)]"
+                      >
+                        <IconEgg />
+                      </button>
+                    )}
                     {busy && !input.trim() ? (
                       <button
                         type="button"
                         aria-label={t("codexpane.interrupt")}
                         onClick={handleInterrupt}
                         onMouseDown={(e) => e.stopPropagation()}
-                        className="mb-0.5 grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--mx-danger-bright)] transition-colors hover:bg-[var(--mx-danger-bg)] hover:text-[var(--mx-danger)]"
+                        className="mb-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--mx-danger-bright)] transition-colors hover:bg-[var(--mx-danger-bg)] hover:text-[var(--mx-danger)]"
                       >
                         <IconStop />
                       </button>
@@ -2010,7 +2108,7 @@ export function CodexPane(props: CodexPaneProps) {
                         onClick={handleSend}
                         disabled={!canSend}
                         onMouseDown={(e) => e.stopPropagation()}
-                        className="mb-0.5 grid h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--mx-muted)] transition-colors hover:bg-[var(--mx-accent-soft)] hover:text-[var(--mx-accent)] disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[var(--mx-muted)]"
+                        className="mb-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-full text-[var(--mx-muted)] transition-colors hover:bg-[var(--mx-accent-soft)] hover:text-[var(--mx-accent)] disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-[var(--mx-muted)]"
                       >
                         <IconSend />
                       </button>
@@ -2220,6 +2318,9 @@ export function CodexPane(props: CodexPaneProps) {
                                       ) : (
                                         models.map((m) => {
                                           const active = groupActive && m.id === activeModelName;
+                                          // 近期异常置灰+悬浮说明(claude 侧 503 检测共享表;
+                                          // 可点=强选逃生门,跑通自动清除)。
+                                          const bad = getModelHealthEntry(m.id);
                                           return (
                                             <button
                                               key={m.id}
@@ -2227,12 +2328,18 @@ export function CodexPane(props: CodexPaneProps) {
                                               onMouseDown={(e) => e.stopPropagation()}
                                               onClick={() => applyProviderModel(p, m.id)}
                                               className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left transition-colors ${
+                                                bad ? "opacity-40 " : ""
+                                              }${
                                                 active
                                                   ? "bg-[var(--mx-selected-bg)] text-[var(--mx-text)]"
                                                   : "text-[var(--mx-muted)] hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
                                               }`}
+                                              title={bad ? healthTooltip(bad) : m.displayName || m.id}
                                             >
                                               <span className="flex-1 truncate font-mono text-[11px] font-semibold" title={m.displayName || m.id}>{m.displayName || m.id}</span>
+                                              {bad && (
+                                                <span className="shrink-0 text-[10px] text-[var(--mx-warning-bright)]" aria-hidden>⚠</span>
+                                              )}
                                               {active && (
                                                 <svg className="h-3 w-3 shrink-0 text-[var(--mx-accent)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" aria-hidden>
                                                   <path d="M5 13l4 4L19 7" />
@@ -2269,6 +2376,8 @@ export function CodexPane(props: CodexPaneProps) {
                               availableModels.map((m) => {
                                 const alias = getCodexTransportRef.current(activeTabId)?.getSelectedModelAlias();
                                 const active = alias === m.slug || (!alias && model === m.slug);
+                                // 近期异常置灰+悬浮说明(同分组分支)。
+                                const bad = getModelHealthEntry(m.slug);
                                 return (
                                   <button
                                     key={m.slug}
@@ -2276,12 +2385,18 @@ export function CodexPane(props: CodexPaneProps) {
                                     onMouseDown={(e) => e.stopPropagation()}
                                     onClick={() => applyModel(m.slug)}
                                     className={`flex w-full items-center gap-2 rounded px-2 py-1.5 text-left transition-colors ${
+                                      bad ? "opacity-40 " : ""
+                                    }${
                                       active
                                         ? "bg-[var(--mx-selected-bg)] text-[var(--mx-text)]"
                                         : "text-[var(--mx-muted)] hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
                                     }`}
+                                    title={bad ? healthTooltip(bad) : m.displayName}
                                   >
                                     <span className="flex-1 truncate font-mono text-[11px] font-semibold" title={m.displayName}>{m.displayName}</span>
+                                    {bad && (
+                                      <span className="shrink-0 text-[10px] text-[var(--mx-warning-bright)]" aria-hidden>⚠</span>
+                                    )}
                                     {active && (
                                       <svg className="h-3 w-3 shrink-0 text-[var(--mx-accent)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" aria-hidden>
                                         <path d="M5 13l4 4L19 7" />
@@ -3398,6 +3513,99 @@ function IconSend() {
       <path d="M12 19V5" />
       <path d="M5 12l7-7 7 7" />
     </svg>
+  );
+}
+
+/** 孵化按钮图标(蛋形):输入框一键排队消息等会话空闲自动投。
+ *  size 可调(2026-11-26 图标统一精修):按钮 18 与发送同档,孵化 pill 徽标 11 同图形
+ *  缩小——emoji(🥚)在 Win 上走 Segoe Emoji 渲染,与 SVG 线性图标风格割裂,已全替换。 */
+function IconEgg({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
+      <path d="M12 21.5c4.1 0 7.5-3.2 7.5-7.2 0-3.3-2.3-7.2-4.3-9.8C14.4 3 13.4 2.5 12 2.5S9.6 3 8.8 4.5C6.8 7.1 4.5 11 4.5 14.3c0 4 3.4 7.2 7.5 7.2z" />
+    </svg>
+  );
+}
+
+/** 附件按钮图标(回形针,斜置款):文件选取/拖拽(≤3)。
+ *  2026-11-27 用户反馈按钮偏大:📎 收小一档(28px 钮 + 16px 图标)与主按钮分层——
+ *  辅助入口小、发送/孵化大;16px 下 strokeWidth 提 2.25 补偿(实际线宽 1.5px,
+ *  与 18px+strokeWidth 2 的主按钮粗细一致,不显细淡)。 */
+function IconPaperclip({ size = 18, strokeWidth = 2 }: { size?: number; strokeWidth?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+    </svg>
+  );
+}
+
+/** 文件图标(折角文档,线性):附件条非图片 chip 用(替换 📄 emoji,风格统一)。 */
+function IconFile({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z" />
+      <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+    </svg>
+  );
+}
+
+/** 孵化排队徽标(2026-11-26 位置优化,用户:「放执行/思考这行,消息框上方右侧」):
+ *  小 pill(🥚 N)挂状态行右侧,点开 Popover 列表逐条取消;取代原全宽独立提示行。
+ *  空列表返回 null(busy 行/兜底右对齐行统一用它)。 */
+function IncubatorBadge({
+  items,
+  cancel,
+  t,
+  align,
+}: {
+  items: { id: string; text: string; status: string }[];
+  cancel: (id: string) => void;
+  t: (key: string, opts?: Record<string, unknown>) => string;
+  align?: "start" | "center" | "end";
+}) {
+  if (items.length === 0) return null;
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          aria-label={t("codexpane.incubating", { n: items.length })}
+          title={t("codexpane.incubating", { n: items.length })}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="flex shrink-0 items-center gap-1 rounded bg-[var(--mx-border)] px-1.5 py-0.5 text-[10px] text-[var(--mx-muted)] transition-colors hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
+        >
+          <IconEgg size={11} />
+          {items.length}
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        side="top"
+        align={align ?? "end"}
+        sideOffset={4}
+        onOpenAutoFocus={(e) => e.preventDefault()}
+        className="mx-menu mx-scroll-pretty max-h-[50vh] w-[380px] max-w-[calc(100vw-2rem)] overflow-y-auto border border-[var(--mx-border)] bg-[var(--mx-surface)] p-1.5 shadow-xl"
+      >
+        <div className="px-1.5 pb-1 pt-0.5 text-[11px] text-[var(--mx-faint)]">{t("codexpane.incubateListTitle")}</div>
+        {items.map((it) => (
+          <div key={it.id} className="group/inc flex items-start gap-2 rounded px-1.5 py-1 hover:bg-[var(--mx-hover-bg)]">
+            <span className="mt-0.5 shrink-0 text-[10px] text-[var(--mx-faint)]">
+              {it.status === "queued" ? t("codexpane.incubateQueued") : t("codexpane.incubatePending")}
+            </span>
+            <span className="min-w-0 flex-1 break-all text-[12px] leading-snug text-[var(--mx-text)]" title={it.text}>
+              {it.text}
+            </span>
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => cancel(it.id)}
+              className="shrink-0 rounded bg-[var(--mx-border)] px-1.5 py-0.5 text-[10px] text-[var(--mx-muted)] opacity-0 transition-opacity group-hover/inc:opacity-100 hover:bg-[var(--mx-danger-bg)] hover:text-[var(--mx-danger)]"
+            >
+              {t("codexpane.incubateCancel")}
+            </button>
+          </div>
+        ))}
+      </PopoverContent>
+    </Popover>
   );
 }
 

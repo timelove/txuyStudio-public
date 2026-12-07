@@ -1162,6 +1162,26 @@ class _ChatPageState extends State<ChatPage> {
         ));
     }
 
+    // 速记与孵化(2026-12-07 用户:「手机端的随记也对应上,以及孵化」):两 provider
+    // 通用——随记存项目记录(git 上下文桌面端采集,桌面指挥台随记列可见);孵化把
+    // 输入框文字排队等会话空闲自动发(与桌面输入框 🥚 同语义,不打断运行轮)。
+    rows
+      ..add(_sectionLabel("速记与孵化"))
+      ..add(_cmdTile(
+        icon: Icons.edit_note_outlined,
+        title: "项目随记",
+        subtitle: "写下想法存进项目随记(自动带 git 分支+最近提交)",
+        enabled: true,
+        onTap: () => _addNoteRemote(sheetCtx),
+      ))
+      ..add(_cmdTile(
+        icon: Icons.schedule_send_outlined,
+        title: "孵化当前输入",
+        subtitle: "把输入框文字排队,等会话空闲自动发送(不打断运行)",
+        enabled: _input.text.trim().isNotEmpty,
+        onTap: () => _incubateInput(sheetCtx),
+      ));
+
     if (_provider == "claude") {
       rows
         ..add(_sectionLabel("上下文"))
@@ -1186,6 +1206,13 @@ class _ChatPageState extends State<ChatPage> {
         ..add(_sectionLabel("权限模式"))
         ..addAll(_claudeModeChoices(sheetCtx))
         ..add(_sectionLabel("进程"))
+        ..add(_cmdTile(
+          icon: Icons.history,
+          title: "继续之前的任务",
+          subtitle: "拉本目录最近一条历史会话 --resume 续接(桌面端同款快捷卡)",
+          enabled: !_busy,
+          onTap: () => _resumeLatest(closeSheet: sheetCtx),
+        ))
         ..add(_cmdTile(
           icon: Icons.restart_alt,
           title: "重启会话进程",
@@ -1716,6 +1743,95 @@ class _ChatPageState extends State<ChatPage> {
       _toast(label);
     } catch (e) {
       if (mounted) setState(() => _error = "指令失败: $e");
+    }
+  }
+
+  /// 「继续之前的任务」(2026-12-07,桌面端询问卡的同款快捷触发):拉本 cwd 最近一条
+  /// 历史会话 kill+--resume 拉起。无可恢复历史给提示。
+  Future<void> _resumeLatest({BuildContext? closeSheet}) async {
+    if (closeSheet != null) Navigator.pop(closeSheet);
+    try {
+      final resp = await widget.client.request("chat.resumeLatest", {
+        "projectId": widget.projectId,
+        "tabId": widget.tabId,
+      });
+      final r = (resp["result"] as Map?)?.cast<String, dynamic>();
+      if (!mounted) return;
+      await _refreshStatus(quiet: true);
+      if (!mounted) return;
+      if (r?["resumed"] == true) {
+        final title = (r?["title"] as String?) ?? "";
+        _toast("已继续最近会话${title.isEmpty ? "" : ":$title"}(${r?["messageCount"] ?? 0} 条消息)");
+      } else {
+        _toast("本目录没有可继续的历史会话");
+      }
+    } catch (e) {
+      if (mounted) setState(() => _error = "继续会话失败: $e");
+    }
+  }
+
+  /// 项目随记(2026-12-07):快捷面板弹出多行输入对话框 → `notes.add`(桌面端直调
+  /// add_project_note,git 分支/最近提交按项目根自动采集,桌面指挥台随记列同源可见)。
+  Future<void> _addNoteRemote(BuildContext sheetCtx) async {
+    final ctrl = TextEditingController();
+    final text = await showDialog<String>(
+      context: sheetCtx,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Mx.surface,
+        title: const Text("项目随记", style: TextStyle(fontSize: 16, color: Mx.textBright)),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLines: 4,
+          minLines: 2,
+          style: const TextStyle(fontSize: 14, color: Mx.text),
+          decoration: const InputDecoration(
+            hintText: "想法/设计速记…(自动带 git 分支+最近提交)",
+            hintStyle: TextStyle(fontSize: 12, color: Mx.dim),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("取消")),
+          TextButton(onPressed: () => Navigator.pop(ctx, ctrl.text), child: const Text("存随记")),
+        ],
+      ),
+    );
+    if (text == null) return;
+    final t = text.trim();
+    if (t.isEmpty) {
+      _toast("随记内容为空");
+      return;
+    }
+    try {
+      final resp = await widget.client.request("notes.add", {
+        "projectId": widget.projectId,
+        "text": t,
+      });
+      final r = (resp["result"] as Map?)?.cast<String, dynamic>();
+      final branch = (r?["gitBranch"] as String?) ?? "";
+      _toast(branch.isEmpty ? "已存随记" : "已存随记(⎇$branch)");
+    } catch (e) {
+      _toast("随记失败: $e");
+    }
+  }
+
+  /// 孵化当前输入(2026-12-07):输入框文字一键排队 → `chat.incubate`(桌面端直调
+  /// conductor_inbox_incubate,单目标 Queued 等空闲终态自动补投,不打断运行轮)。
+  Future<void> _incubateInput(BuildContext sheetCtx) async {
+    final text = _input.text.trim();
+    if (text.isEmpty) return;
+    Navigator.pop(sheetCtx);
+    try {
+      await widget.client.request("chat.incubate", {
+        "projectId": widget.projectId,
+        "tabId": widget.tabId,
+        "text": text,
+      });
+      if (!mounted) return;
+      setState(_input.clear);
+      _toast("已入孵化队列,会话空闲后自动发送");
+    } catch (e) {
+      _toast("孵化失败: $e");
     }
   }
 

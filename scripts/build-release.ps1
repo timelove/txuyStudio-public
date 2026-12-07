@@ -63,10 +63,16 @@ try {
     }
   }
   if (-not $SkipAndroid) {
-    $dart = @('build', 'apk', '--release')
-    if ($env:TXUY_UPDATE_ENDPOINT) { $dart += "--dart-define=TXUY_UPDATE_SOURCE=$env:TXUY_UPDATE_ENDPOINT" }
-    & $Flutter @dart
-    if ($LASTEXITCODE -ne 0) { throw "flutter build apk failed (exit $LASTEXITCODE)" }
+    # flutter 项目在 companion/app(2026-12-07 修:此前在仓库根跑,报 No pubspec.yaml)。
+    Push-Location (Join-Path $root 'companion\app')
+    try {
+      $dart = @('build', 'apk', '--release')
+      if ($env:TXUY_UPDATE_ENDPOINT) { $dart += "--dart-define=TXUY_UPDATE_SOURCE=$env:TXUY_UPDATE_ENDPOINT" }
+      & $Flutter @dart
+      if ($LASTEXITCODE -ne 0) { throw "flutter build apk failed (exit $LASTEXITCODE)" }
+    } finally {
+      Pop-Location
+    }
   }
 } finally {
   Pop-Location

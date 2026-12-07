@@ -207,9 +207,10 @@ export type ClaudeMessage = {
   compactKind?: "boundary" | "summary";
   /** compact boundary 的压缩比信息(仅 kind:"boundary" 有)。 */
   compactMeta?: CompactMeta;
-  /** notice 节点的载荷(仅 role:"notice" 有):后台任务完成/失败/停止、历史回填、添加工作目录等系统级轻提示。 */
+  /** notice 节点的载荷(仅 role:"notice" 有):后台任务完成/失败/停止、历史回填、添加工作目录、
+   *  意外退出自动续接等系统级轻提示。 */
   notice?: {
-    kind: "bg_done" | "bg_failed" | "bg_stopped" | "history_resumed" | "add_dir";
+    kind: "bg_done" | "bg_failed" | "bg_stopped" | "history_resumed" | "add_dir" | "auto_resumed";
     summary: string;
     /** history_resumed 专用:回填元信息(条数/是否截断/是否失败)。summary 留空,文案由
      *  ClaudePane 渲染时按 history 字段 i18n 本地化(transport 层无 i18n 上下文)。 */
@@ -812,6 +813,11 @@ export function applyEvent(state: ClaudeStreamState, payload: ClaudeEventPayload
       if (next.pendingPermissions.length > 0) next.pendingPermissions = [];
       // 轮次终态 → 同轮 API 闪断重试提示一并清除(成功=已自愈;失败=转 error 样式)。
       next.apiRetry = null;
+      // 等总结旗标一并清除:手动 compact 的总结必在 result 前(boundary→summary→result,
+      // 探针实测);auto compact 不发总结消息(2026-12-01 转录实证),旗标若无 result 清会
+      // 残留到下次发消息——期间用户按停止时 CLI 补发的 "[Request interrupted by user]"
+      // 合成 user 消息会被误吞成压缩总结卡片。
+      next.expectingCompactSummary = false;
       next.lastResult = {
         success: payload.success,
         durationMs: payload.durationMs ?? 0,

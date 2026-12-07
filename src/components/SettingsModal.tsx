@@ -273,7 +273,7 @@ type SettingsPageProps = {
 export function SettingsPage({ initialTab, onClose, onTitlePointerDown, onTitleDoubleClick }: SettingsPageProps) {
   const { t } = useTranslation();
   const { locale, changeLanguage } = useI18n();
-  const { fontSize, changeFontSize, bgSetting, changeBgSetting, showPromptBanner, changeShowPromptBanner, skipCloseConfirm, changeSkipCloseConfirm } = useSettings();
+  const { fontSize, changeFontSize, bgSetting, changeBgSetting, showPromptBanner, changeShowPromptBanner, skipCloseConfirm, changeSkipCloseConfirm, autoAnswerQuestion, changeAutoAnswerQuestion, autoAnswerDelaySec, changeAutoAnswerDelaySec } = useSettings();
   const { themeId, changeTheme, themes } = useTheme();
   // 主题切换控件的 ref:View Transitions 圆形 reveal 的触发点(控件中心)。
   const themeGroupRef = useRef<HTMLDivElement>(null);
@@ -530,6 +530,49 @@ export function SettingsPage({ initialTab, onClose, onTitlePointerDown, onTitleD
                     />
                   </button>
                 </div>
+              </section>
+
+              {/* AI 提问自动选择分区(2026-11-26 用户:「非批准工具调用的选择选项没做自动选,
+                  加开关,根据阈值做自动选择」):AskUserQuestion 选项卡出现后等阈值秒数无人
+                  介入 → 自动选一项发出(优先 Recommended,无标注选第一项),与手点同链。
+                  哲学同代批宽限:先亮倒计时把决定送到面前,到点才代行。 */}
+              <section className="mt-4 border-t border-[var(--mx-border)] pt-3">
+                <div className="flex items-center justify-between">
+                  <div className="min-w-0 pr-3">
+                    <div className="text-[10px] uppercase tracking-wide text-[var(--mx-faint)]">{t("settings.autoAnswer.title")}</div>
+                    <div className="mt-1 text-[10px] text-[var(--mx-faint)]">{t("settings.autoAnswer.hint")}</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoAnswerQuestion}
+                    aria-label={t("settings.autoAnswer.title")}
+                    onClick={() => changeAutoAnswerQuestion(!autoAnswerQuestion)}
+                    className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
+                      autoAnswerQuestion ? "bg-(color:--mx-accent)" : "bg-(color:--mx-border-strong)"
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-[left] ${
+                        autoAnswerQuestion ? "left-[18px]" : "left-0.5"
+                      }`}
+                    />
+                  </button>
+                </div>
+                {autoAnswerQuestion && (
+                  <div className="mt-3">
+                    <div className="mb-1.5 text-[11px] text-[var(--mx-muted)]">{t("settings.autoAnswer.delayTitle")}</div>
+                    <StepperSlider
+                      value={autoAnswerDelaySec}
+                      min={5}
+                      max={120}
+                      step={5}
+                      onValueChange={changeAutoAnswerDelaySec}
+                      ariaLabel={t("settings.autoAnswer.delayTitle")}
+                      trailing={<span className="w-10 text-right text-[11px] tabular-nums text-[var(--mx-muted)]">{autoAnswerDelaySec}s</span>}
+                    />
+                  </div>
+                )}
               </section>
             </TabsContent>
 

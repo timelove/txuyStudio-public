@@ -391,7 +391,7 @@ export function SettingsPanel({
                     return (
                       <label
                         key={m}
-                        className="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-xs hover:bg-[var(--mx-surface-soft)]"
+                        className="flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-xs hover:bg-[var(--mx-card-inner)]"
                       >
                         <input
                           type="checkbox"

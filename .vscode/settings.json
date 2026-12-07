@@ -1,0 +1,37 @@
+{
+  // 大仓瘦身(2026-11-30):本仓 target 21G/build 1.2G/.dart_tool 690M/node_modules 260M,
+  // 全排除出文件监视与搜索——VS Code 打开不再扫 23G 重目录(每笔文件 IO 还要过安全引擎,
+  // 不排除则监视器+搜索全扑上去,打开即卡)。
+  "files.watcherExclude": {
+    "**/src-tauri/target/**": true,
+    "**/companion/app/build/**": true,
+    "**/companion/app/.dart_tool/**": true,
+    "**/node_modules/**": true,
+    "**/dist/**": true,
+    "**/.git/objects/**": true
+  },
+  "search.exclude": {
+    "**/src-tauri/target": true,
+    "**/companion/app/build": true,
+    "**/companion/app/.dart_tool": true,
+    "**/node_modules": true,
+    "**/dist": true,
+    "**/.work": true,
+    "**/package-lock.json": true,
+    "**/*.lock": true
+  },
+  // 文件树里隐藏纯构建产物(目录还在,只是不显示;搜索已被 search.exclude 覆盖)。
+  "files.exclude": {
+    "**/companion/app/.dart_tool": true,
+    "**/companion/app/build": true
+  },
+  // rust-analyzer 只管两个 Rust 工作区,关掉 save 时全量 cargo check(大仓每次保存卡
+  // 半天,类型检查交给手动 cargo check / txuyStudio 内置 AI 流程)。
+  "rust-analyzer.linkedProjects": ["src-tauri/Cargo.toml", "crates/txuy-core/Cargo.toml"],
+  "rust-analyzer.checkOnSave": false,
+  "rust-analyzer.files.excludeDirs": ["src-tauri/target"],
+  // TS:语言服务排除非 TS 重目录(.work 文档库 85M 不让 tsserver 扫)。
+  "typescript.tsserver.exclude": ["**/.work/**"],
+  // 单文件大 JSON(会话 jsonl 等)不解析高亮,防卡。
+  "files.maxMemoryForLargeFilesMB": 1024
+}

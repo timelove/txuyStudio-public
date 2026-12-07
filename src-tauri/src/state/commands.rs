@@ -126,6 +126,7 @@ pub async fn open_project(
         claude_allowed_tools: Vec::new(),
         claude_tab_sessions: Default::default(),
         fleet_workers: Vec::new(),
+        project_notes: Vec::new(),
     };
     let new_active = record.id.clone();
 
@@ -311,6 +312,137 @@ pub async fn remove_recent_project(
         return Err(e);
     }
     Ok(snapshot)
+}
+
+/// 添加一条项目随记(2026-12-07 用户需求):自动采集录入时刻的 git 上下文(分支+最近提交,
+/// 采集失败为 None 不阻断),插入 `project_notes` 头部并落盘。返回新建条目(前端乐观插入)。
+#[tauri::command]
+pub async fn add_project_note(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    text: String,
+    source: Option<String>,
+) -> Result<txuy_core::state::ProjectNote, String> {
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err("note text is empty".into());
+    }
+    let root = {
+        let snap = state.inner.lock().map_err(|e| e.to_string())?;
+        snap.projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("project not found: {project_id}"))?
+    };
+    // git 上下文采集(锁外,子进程毫秒级;失败静默 None——随记不该因 git 缺失失败)。
+    let git_branch = git_capture(&root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let git_commit = git_capture(&root, &["log", "-1", "--pretty=format:%h %s"]);
+    let note = txuy_core::state::ProjectNote {
+        id: format!("note-{}", uuid::Uuid::new_v4()),
+        created_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+        text,
+        git_branch,
+        git_commit,
+        source: source.unwrap_or_else(|| "unknown".into()),
+    };
+    {
+        let mut snap = state.inner.lock().map_err(|e| e.to_string())?;
+        if let Some(p) = snap.projects.iter_mut().find(|p| p.id == project_id) {
+            p.project_notes.insert(0, note.clone());
+        }
+    }
+    if let Err(e) = persistence::save(&app, &state.inner.lock().map_err(|e| e.to_string())?.clone()) {
+        log::error!("add_project_note: persist failed: {e}");
+        return Err(e);
+    }
+    // 通知指挥台 refetch(2026-12-07 随记列独立成栏):AI 输入框 /note、输入框 📝 钮
+    // 存的随记即时出现在指挥台随记列(NotesColumn 以 snapshot 引用为 refreshKey)。
+    let count = app
+        .try_state::<crate::conductor::ConductorState>()
+        .and_then(|c| c.0.lock().ok().map(|d| crate::conductor::attention_count(&d)))
+        .unwrap_or(0);
+    crate::conductor::emit_event(&app, count, "inbox");
+    Ok(note)
+}
+
+/// 删除一条项目随记(id 定位;幂等,无匹配静默成功)。
+#[tauri::command]
+pub async fn remove_project_note(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    note_id: String,
+) -> Result<(), String> {
+    {
+        let mut snap = state.inner.lock().map_err(|e| e.to_string())?;
+        if let Some(p) = snap.projects.iter_mut().find(|p| p.id == project_id) {
+            p.project_notes.retain(|n| n.id != note_id);
+        }
+    }
+    if let Err(e) = persistence::save(&app, &state.inner.lock().map_err(|e| e.to_string())?.clone()) {
+        log::error!("remove_project_note: persist failed: {e}");
+        return Err(e);
+    }
+    // 通知指挥台 refetch(随记列同步,同 add_project_note)。
+    let count = app
+        .try_state::<crate::conductor::ConductorState>()
+        .and_then(|c| c.0.lock().ok().map(|d| crate::conductor::attention_count(&d)))
+        .unwrap_or(0);
+    crate::conductor::emit_event(&app, count, "inbox");
+    Ok(())
+}
+
+/// 拉项目随记列表(2026-12-07)。`project_id` None = 全部项目(指挥台随记区跨项目视图),
+/// 返回带 projectId/projectName 供分组展示;单项目也走同结构(前端一态)。倒序=新在前
+/// (add 时已 insert 头部,这里直接收集)。
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectNoteView {
+    #[serde(flatten)]
+    pub note: txuy_core::state::ProjectNote,
+    pub project_id: String,
+    pub project_name: String,
+}
+
+#[tauri::command]
+pub async fn list_project_notes(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> Result<Vec<ProjectNoteView>, String> {
+    let snap = state.inner.lock().map_err(|e| e.to_string())?;
+    Ok(snap
+        .projects
+        .iter()
+        .filter(|p| project_id.as_deref().map_or(true, |id| p.id == id))
+        .flat_map(|p| {
+            p.project_notes
+                .iter()
+                .map(move |n| ProjectNoteView {
+                    note: n.clone(),
+                    project_id: p.id.clone(),
+                    project_name: p.name.clone(),
+                })
+        })
+        .collect())
+}
+
+/// 在项目根跑一条 git 命令取首行 stdout(分支/提交摘要采集;失败/非 git 返回 None)。
+fn git_capture(root: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
 }
 
 /// 设置当前 active 项目(驱动顶部项目下拉高亮 + 左栏/分屏内容)。

@@ -150,7 +150,21 @@ impl ShellRunRegistry {
                     if let Err(e) = child.kill() {
                         log::warn!("kill_all_blocking(shell_run): kill {tid}: {e}");
                     }
-                    let _ = child.wait();
+                    // 有界收尸(2026-12-02 整机死挂 ×2 修复,同 claude/codex/pty 侧):
+                    // wait() 无限等会在进程被安全引擎内核过滤卡死时冻结整条退出链。
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(3_000);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) if std::time::Instant::now() >= deadline => {
+                                log::warn!("kill_all_blocking(shell_run): {tid} unreapable (>3s), leaking it");
+                                break;
+                            }
+                            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                            Err(_) => break,
+                        }
+                    }
                     count += 1;
                 }
             }

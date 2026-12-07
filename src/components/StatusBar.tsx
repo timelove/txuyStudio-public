@@ -10,7 +10,7 @@ import type { ClaudeSessionKind } from "../domain/claudeStream";
 import { autoCheckUpdate, getUpdaterSnapshot, subscribeUpdater, type UpdaterSnapshot } from "../domain/appUpdater";
 import type { ConductorToolEventPayload, StageBeatsReadonly, ToolBeat } from "../domain/conductor";
 import { mergeToolBeats } from "../domain/conductor";
-import { sessionColor, toolColor } from "../conductor/StagePanel";
+import { sessionColor, toolColor } from "../conductor/stageColors";
 import { relativeTime } from "../conductor/ui";
 import type { SettingsTab } from "./SettingsModal";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/Tooltip";
@@ -364,7 +364,7 @@ function StageMiniBar() {
   // 相对时间/热度衰减心跳(纯触发重渲染,值不用)。
   const [, setTick] = useState(0);
 
-  // 冷启动基线(只读命令,含 XP 总账但微条不消费)+ 逐帧增量(seq 归并,与快照竞态不丢拍)。
+  // 冷启动基线(只读命令)+ 逐帧增量(seq 归并,与快照竞态不丢拍)。
   useEffect(() => {
     invoke<StageBeatsReadonly>("conductor_tool_beats")
       .then((s) => setBeats((prev) => mergeToolBeats(s?.beats ?? [], prev)))

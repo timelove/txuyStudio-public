@@ -26,6 +26,28 @@ const BG_SETTING_KEY = "mx.bgSetting";
 /** 消息流顶部悬浮条(当前问题吸顶条)显示开关的 localStorage 键(纯视觉,不走后端)。 */
 const SHOW_PROMPT_BANNER_KEY = "mx.showPromptBanner";
 
+/** AI 提问自动选择开关的 localStorage 键(2026-11-26 用户:「非批准工具调用的选择选项
+ *  加自动选开关,根据阈值做自动选择」)。纯 pane 本地行为(answerQuestion 同链发消息),
+ *  不涉后端,不走 state.json。 */
+const AUTO_ANSWER_KEY = "mx.autoAnswerQuestion";
+
+/** 自动选择等待秒数的 localStorage 键(阈值:问题出现后等 N 秒无人介入才代选)。 */
+const AUTO_ANSWER_DELAY_KEY = "mx.autoAnswerDelaySec";
+
+const AUTO_ANSWER_DELAY_MIN = 5;
+const AUTO_ANSWER_DELAY_MAX = 300;
+
+/** 读自动选择等待秒数(缺省/损坏回退 30,clamp 到 [5,300])。 */
+function loadAutoAnswerDelaySec(): number {
+  try {
+    const raw = Number(localStorage.getItem(AUTO_ANSWER_DELAY_KEY));
+    if (!Number.isFinite(raw)) return 30;
+    return Math.min(AUTO_ANSWER_DELAY_MAX, Math.max(AUTO_ANSWER_DELAY_MIN, Math.round(raw)));
+  } catch {
+    return 30;
+  }
+}
+
 /** 从 localStorage 读悬浮条开关(缺省/损坏回退 true = 显示)。 */
 function loadShowPromptBanner(): boolean {
   try {
@@ -69,6 +91,14 @@ type SettingsContextValue = {
   skipCloseConfirm: boolean;
   /** 切换关闭确认豁免 + 后端 state.json 持久化(弹窗勾选与设置开关双写同一字段)。 */
   changeSkipCloseConfirm: (skip: boolean) => void;
+  /** AI 提问(AskUserQuestion 选项卡)自动选择开关;false = 恒等人点(默认)。 */
+  autoAnswerQuestion: boolean;
+  /** 切换自动选择 + localStorage 持久化。 */
+  changeAutoAnswerQuestion: (on: boolean) => void;
+  /** 自动选择等待秒数(阈值,默认 30;到点无人介入才代选,人在场时来得及自己点)。 */
+  autoAnswerDelaySec: number;
+  /** 改等待秒数(clamp [5,300])+ localStorage 持久化。 */
+  changeAutoAnswerDelaySec: (sec: number) => void;
 };
 
 const SettingsContext = createContext<SettingsContextValue | null>(null);
@@ -91,6 +121,33 @@ export function SettingsProvider({
   const [skipCloseConfirm, setSkipCloseConfirm] = useState<boolean>(
     () => initialSkipCloseConfirm ?? false,
   );
+  const [autoAnswerQuestion, setAutoAnswerQuestion] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(AUTO_ANSWER_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [autoAnswerDelaySec, setAutoAnswerDelaySec] = useState<number>(loadAutoAnswerDelaySec);
+
+  const changeAutoAnswerQuestion = (on: boolean) => {
+    setAutoAnswerQuestion(on);
+    try {
+      localStorage.setItem(AUTO_ANSWER_KEY, on ? "1" : "0");
+    } catch {
+      /* 写失败(隐私模式)忽略,仅内存生效 */
+    }
+  };
+
+  const changeAutoAnswerDelaySec = (sec: number) => {
+    const clamped = Math.min(AUTO_ANSWER_DELAY_MAX, Math.max(AUTO_ANSWER_DELAY_MIN, Math.round(sec)));
+    setAutoAnswerDelaySec(clamped);
+    try {
+      localStorage.setItem(AUTO_ANSWER_DELAY_KEY, String(clamped));
+    } catch {
+      /* 写失败(隐私模式)忽略,仅内存生效 */
+    }
+  };
 
   const changeSkipCloseConfirm = (skip: boolean) => {
     setSkipCloseConfirm(skip);
@@ -130,7 +187,7 @@ export function SettingsProvider({
 
   return (
     <SettingsContext.Provider
-      value={{ fontSize, changeFontSize, bgSetting, changeBgSetting, showPromptBanner, changeShowPromptBanner, skipCloseConfirm, changeSkipCloseConfirm }}
+      value={{ fontSize, changeFontSize, bgSetting, changeBgSetting, showPromptBanner, changeShowPromptBanner, skipCloseConfirm, changeSkipCloseConfirm, autoAnswerQuestion, changeAutoAnswerQuestion, autoAnswerDelaySec, changeAutoAnswerDelaySec }}
     >
       {children}
     </SettingsContext.Provider>

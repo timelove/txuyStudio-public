@@ -4,6 +4,7 @@
 //! 因此命令无锁、无 managed state,每次请求自取数据。
 
 pub mod commands;
+pub mod ides;
 
 /// 系统内存占用快照。前端底部状态栏用 `percent` 显示 `MEM xx%`。
 #[derive(Clone, serde::Serialize)]

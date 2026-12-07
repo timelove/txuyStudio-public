@@ -9,6 +9,8 @@ import { SplitPaneButtons } from "./SplitPaneButtons";
 import { FilePreview } from "./FilePreview";
 import { Button } from "./ui/Button";
 import { Popover, PopoverTrigger } from "./ui/Popover";
+import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "./ui/ContextMenu";
+import { IdeOpenItems } from "./IdeOpenItems";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/Tooltip";
 import { Tabs, TabsList, TabsTrigger } from "./ui/Tabs";
 import { listDir, readFile, writeFile, startFsWatch, stopFsWatch, onFsChange, type FileNode, type OpenFile, type ModelPool } from "../domain/fileTree";
@@ -690,8 +692,10 @@ export function FileTreePane({
                   {({ node, style }: { node: NodeApi<FileNode>; style: CSSProperties }) => {
                     const isSel = activeFilePath === node.data.id;
                     return (
-                      <Tooltip key={node.id}>
+                      <ContextMenu key={node.id}>
+                      <Tooltip>
                       <TooltipTrigger asChild>
+                      <ContextMenuTrigger asChild>
                       <div
                         style={{ ...style, fontSize, lineHeight: `${treeRowHeight}px` }}
                         className={`flex cursor-pointer items-center gap-1 whitespace-nowrap px-1 hover:bg-[var(--mx-hover-bg)] ${
@@ -703,6 +707,9 @@ export function FileTreePane({
                         // → 点目录不展开。改用 onMouseDown(必定触发)绕过;onDragStart 阻止残留 drag。
                         onDragStart={(e) => e.preventDefault()}
                         onMouseDown={(e) => {
+                          // 非左键(右键/中键)跳过:右键只弹菜单,不误触发展开/激活(2026-11-27
+                          // 加右键菜单时顺手修——此前右键 mousedown 也走 toggle/openOrActivate)。
+                          if (e.button !== 0) return;
                           // 双击的第二次 mousedown(detail>=2)跳过:否则与第一次 toggle 抵消(开→关)。
                           if (e.detail >= 2) return;
                           // 目录展开/收起;文件打开/激活(= 绝对路径)触发右栏。
@@ -724,9 +731,16 @@ export function FileTreePane({
                         </span>
                         {loadingId === node.id && <span className="text-[var(--mx-faint)]">…</span>}
                       </div>
+                      </ContextMenuTrigger>
                       </TooltipTrigger>
                       <TooltipContent>{node.data.id}</TooltipContent>
                       </Tooltip>
+                      {/* 右键菜单(2026-11-27 用户:「底部的文件项目也加上右键用 IDE 打开」):
+                          文件与目录皆可(launcher 带文件路径 = 打开该文件)。 */}
+                      <ContextMenuContent>
+                        <IdeOpenItems path={node.data.id} />
+                      </ContextMenuContent>
+                      </ContextMenu>
                     );
                   }}
                 </Tree>

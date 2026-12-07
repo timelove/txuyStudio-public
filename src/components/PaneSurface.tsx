@@ -251,6 +251,7 @@ function renderNode(
           <ClaudePane
             key={k(node.id)}
             {...paneProps}
+            projectId={projectId ?? ""}
             getClaudeTransport={(tabId: string) => getClaudeTransport(node.id, tabId)}
             getShellRunTransport={(tabId: string) => getShellRunTransport(node.id, tabId)}
             onToggleExpand={onToggleExpandPane ? () => onToggleExpandPane!(node.id) : undefined}
@@ -274,6 +275,7 @@ function renderNode(
           <CodexPane
             key={k(node.id)}
             {...paneProps}
+            projectId={projectId ?? ""}
             getCodexTransport={(tabId: string) => getCodexTransport(node.id, tabId)}
             getShellRunTransport={(tabId: string) => getShellRunTransport(node.id, tabId)}
             onToggleExpand={onToggleExpandPane ? () => onToggleExpandPane!(node.id) : undefined}

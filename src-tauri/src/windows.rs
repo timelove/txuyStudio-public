@@ -23,6 +23,25 @@ pub const PROJECT_WINDOW_PREFIX: &str = "project-";
 /// 各自 `open_project`/历史恢复只影响自己;关窗时其项目归档进最近历史(不持久化重建)。
 pub const WORKSPACE_WINDOW_PREFIX: &str = "workspace-";
 
+/// WebView2 浏览器参数——**所有建窗点必须严格同值**(2026-11-26 低配机黑屏调整,用户:
+/// 「电脑性能不够的情况下 webview2 会黑屏」)。两处针对性参数:
+/// - `CalculateNativeWinOcclusion`:Chromium 原生遮挡计算在 Win 上有著名 bug——窗口
+///   最小化/被遮挡/隐藏后恢复时不重绘(黑/白屏)。本应用隐藏常驻窗多(指挥窗/游戏台
+///   复用隐藏窗,最小化监控常态),正中靶心;Electron 社区同款标准处方。
+/// - `--disable-gpu-compositing`:层合成走 CPU——资源紧张时 GPU 合成器失败/超时是
+///   运行中黑屏的直接来源;文本为主的应用 CPU 合成代价可忽略(xterm 的 WebGL 光栅
+///   仍在 GPU,渲染速度不受影响)。
+/// 注意:WRY 里自定义 args 会**整体覆盖**默认值,须把默认 disable-features(msWebOOUI/
+/// msPdfOOUI/msSmartScreenProtection,禁右键迷你菜单/PDF 工具栏/SmartScreen)带上;
+/// 且同 user data + 同参数才共享同一 browser 进程,任一建窗点参数不一致会分裂出
+/// 第二个 WebView2 进程(内存翻倍)。tauri.conf.json 主窗口的 additionalBrowserArgs
+/// 与此常量保持同步。
+pub const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --disable-gpu-compositing";
+
+/// 窗口底色(默认深色主题 --mx-bg #070a12):WebView 首帧/reload 未就绪时露出的窗口
+/// 背景与主题一致,不再黑一块(独立窗 reload、stage 复用强刷都是暴露窗口)。
+pub const WINDOW_BG: (u8, u8, u8) = (7, 10, 18);
+
 /// 判定一个 window label 是否为独立项目窗口。
 pub fn is_project_window(label: &str) -> bool {
     label.starts_with(PROJECT_WINDOW_PREFIX)
@@ -187,7 +206,9 @@ pub async fn open_new_workspace_window(app: AppHandle) -> Result<String, String>
         .min_inner_size(640.0, 480.0)
         .decorations(false)
         .center()
-        .visible(false);
+        .visible(false)
+        .additional_browser_args(BROWSER_ARGS)
+        .background_color(WINDOW_BG.into());
 
     builder
         .build()
@@ -250,7 +271,9 @@ pub async fn open_project_window(
         .min_inner_size(640.0, 480.0)
         .decorations(false)
         .center()
-        .visible(false);
+        .visible(false)
+        .additional_browser_args(BROWSER_ARGS)
+        .background_color(WINDOW_BG.into());
 
     builder
         .build()

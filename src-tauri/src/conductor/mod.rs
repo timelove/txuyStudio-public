@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::state::WindowBounds;
-use inbox::{DecisionRecord, InboxItem, PendingVerdict};
+use inbox::{DecisionRecord, InboxItem, InboxStatus, PendingVerdict};
 
 /// 指挥窗 label(全局单实例;CloseRequested → hide,不销毁 webview,重开瞬时恢复)。
 pub const CONDUCTOR_WINDOW_LABEL: &str = "conductor";
@@ -184,9 +184,6 @@ pub(crate) struct ConductorDisk {
     muted_projects: Vec<String>,
     /// 多步编排计划(自动驾驶三期;serde default 零迁移,上限 20 挤最旧终态)。
     plans: Vec<orchestrate::PlanRecord>,
-    /// Agent 实况 XP 总账(2026-11-19 记录化:演进游戏进度跨重启累计,不再关窗归零;
-    /// serde default 零迁移,老盘无此字段从 0 起步)。
-    stage_xp: u64,
     /// Agent 实况拍落盘镜像(最近 [`TOOL_BEATS`] 条;30s 防抖批量落,运行环形同源)。
     tool_beats: Vec<ToolBeat>,
 }
@@ -332,9 +329,6 @@ pub struct ConductorData {
     /// Agent 实况环形缓冲(最近 [`TOOL_BEATS`] 条,新的在后;快照导出新的在前)。
     /// 2026-11-19 起记录化:镜像随 XP 一起 30s 防抖落 conductor.json,重启回看。
     pub tool_beats: VecDeque<ToolBeat>,
-    /// 实况 XP 总账(持久化镜像在 [`ConductorDisk::stage_xp`];入拍时累加,
-    /// 权重 [`stage_beat_weight`])。
-    pub stage_xp: u64,
     /// 实况落盘脏标记(入拍置位,30s persist loop 消费;退出时 shutdown_all 兜底 flush)。
     pub stage_dirty: bool,
     /// claude tool_use 去重窗(assistant 帧是增量快照,同 tool_use 块逐帧重发;
@@ -345,6 +339,12 @@ pub struct ConductorData {
     /// assistant 的 text block 合并(尾部 500 字符;增量顺序输出,最新 text 帧即末段),
     /// result(success)到达时做末段问句判定 → waiting_choice。key = [`skey`]。
     pub last_text_tail: HashMap<String, String>,
+    /// 后台任务计数(2026-11-26 用户:「有后台任务进行中,孵化也不该进发送,要等后台完成」):
+    /// claude `background_tasks_changed` 权威快照的任务数。>0 = 主轮可能已 Finished 但
+    /// 会话仍被后台任务占着——孵化补投/P4a 领取在此期间不投;归零时补投触发(后台完成
+    /// 是「空闲事件」,kind 不变不会走终态钩子)。运行期态不落盘,重启后由事件流重建;
+    /// codex 无后台任务概念,map 只对 claude 会话有值。key = [`skey`]。
+    pub bg_tasks: HashMap<String, usize>,
 }
 
 /// Agent 实况单拍(2026-11-19,指挥台「Agent 实况」面板,参考 CrommaCode Game View
@@ -387,29 +387,6 @@ static BEAT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// 无拍传 0 即维持从 1 起步)。校准后下一拍 seq = max+1,不与恢复的旧拍撞号。
 pub fn calibrate_beat_seq(max_seq: u64) {
     BEAT_SEQ.fetch_max(max_seq.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
-}
-
-/// 实况拍 XP 权重(后端权威口径,与前端 StagePanel.toolCat/beatWeight 同表):
-/// 读=1 / 写=2 / 执行=2(mcp 归执行) / 派生=3 / 其他=1。
-/// XP 总账在后端按入拍累加落盘(2026-11-19 记录化),前端冷启动只读起步值。
-pub fn stage_beat_weight(tool: &str) -> u64 {
-    let t = tool.to_ascii_lowercase();
-    let is = |names: &[&str]| {
-        names.iter().any(|n| t == *n || t.starts_with(&format!("{n}(")) || t.starts_with(&format!("{n}:")))
-    };
-    if is(&["read", "grep", "glob", "ls", "view", "search", "todowrite", "todoread", "websearch", "webfetch"]) {
-        return 1;
-    }
-    if is(&["edit", "write", "multiedit", "notebookedit", "apply_patch", "patch", "save", "create"]) {
-        return 2;
-    }
-    if is(&["bash", "shell", "powershell", "cmd", "exec"]) || t.starts_with("mcp:") {
-        return 2;
-    }
-    if is(&["task", "agent", "dispatch", "fork"]) {
-        return 3;
-    }
-    1
 }
 
 /// 项目是否被静音(黑名单口径:显式列出才静音,新项目默认参与)。
@@ -581,7 +558,6 @@ pub(crate) fn snapshot_disk(data: &ConductorData) -> ConductorDisk {
         pending_verdicts: data.pending_verdicts.clone(),
         muted_projects: data.muted_projects.clone(),
         plans: data.plans.clone(),
-        stage_xp: data.stage_xp,
         tool_beats: data.tool_beats.iter().cloned().collect(),
     }
 }
@@ -589,7 +565,32 @@ pub(crate) fn snapshot_disk(data: &ConductorData) -> ConductorDisk {
 /// setup 装配:落盘壳加载 → manage 状态 → 启动 AiBus 订阅 watcher。
 /// 必须晚于 `relay::bus::install`(watcher 订阅 AiBus managed state)。
 pub fn install(app: &AppHandle) {
-    let disk = load_disk(app);
+    let mut disk = load_disk(app);
+    // 启动 GC(2026-11-30 用户:「孵化任务上次没执行的,下一次启动还在孵化列表里」):
+    // Queued = 等该会话空闲补投,本质是**运行期态**(与 sessions/touches 同类)——重启后
+    // 「等空闲」的语境已不存在,会话状态由事件流重建,旧消息这时候补投出去是惊吓式
+    // 发送。启动时统一标 Dismissed:pane 孵化列表(Pending+Queued 过滤)即刻干净,
+    // 驿站历史留痕可查(可 conductor_inbox_requeue 手动复活)。Pending(驿站登记的人工
+    // 待办)与循环条目(有自己的节奏)是持久任务,不动。
+    let gc = disk
+        .inbox
+        .iter_mut()
+        .filter(|i| matches!(i.status, InboxStatus::Queued) && !i.repeat_enabled)
+        .map(|i| {
+            i.status = InboxStatus::Dismissed;
+            i.id.clone()
+        })
+        .collect::<Vec<_>>();
+    if !gc.is_empty() {
+        log::info!(
+            "conductor: startup GC: {} stale queued inbox item(s) -> dismissed ({})",
+            gc.len(),
+            gc.join(",")
+        );
+        save_disk(app, &disk)
+            .map_err(|e| log::warn!("conductor: GC persist failed: {e}"))
+            .ok();
+    }
     // seq 计数器校准(2026-11-20):磁盘历史最大 seq 之上续号,新拍不与恢复旧拍撞号
     // (撞号实证:引擎最新拍冻结在旧拍,仅活动强度按 ms 分桶照常更新)。
     let max_seq = disk.tool_beats.iter().map(|b| b.seq).max().unwrap_or(0);
@@ -616,10 +617,10 @@ pub fn install(app: &AppHandle) {
         muted_projects: disk.muted_projects,
         plans: disk.plans,
         tool_beats: disk.tool_beats.into(),
-        stage_xp: disk.stage_xp,
         stage_dirty: false,
         seen_tool_ids: HashMap::new(),
         last_text_tail: HashMap::new(),
+        bg_tasks: HashMap::new(),
     };
     app.manage(ConductorState(Mutex::new(data)));
     // prompt 技艺文件播种(2026-11-18):拆步/验收 system prompt 外置为可编辑 md,
@@ -632,7 +633,7 @@ pub fn install(app: &AppHandle) {
     log::info!("conductor: installed (rule layer P0 + brain/inbox P1 + repeat loop + brain loop P2)");
 }
 
-/// 实况记录防抖落盘(2026-11-19):拍/XP 高频变化(多会话并行时每分钟十几拍),
+/// 实况记录防抖落盘(2026-11-19):拍高频变化(多会话并行时每分钟十几拍),
 /// 逐拍写盘太密——入拍只置脏,本循环 30s 检查一次,脏才同步落 conductor.json。
 /// 退出兜底在 `shutdown_all`(ExitRequested 同步 flush,最多丢最后 30s 内的拍)。
 fn spawn_stage_persist_loop(app: &AppHandle) {

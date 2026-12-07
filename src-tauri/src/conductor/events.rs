@@ -12,7 +12,7 @@ use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::{
-    attention_count, commands, emit_event, now_ms, next_beat_seq, skey, stage_beat_weight, truncate_chars,
+    attention_count, commands, emit_event, now_ms, next_beat_seq, skey, truncate_chars,
     ConductorData, ConductorState, SessionKind, SessionStatus, ToolBeat, SEEN_TOOL_IDS, TOOL_BEATS,
 };
 use crate::relay::bus::AiBus;
@@ -50,6 +50,37 @@ fn process_frame(app: &AppHandle, frame: &Value) {
         return;
     };
     let Some(payload) = frame.get("payload") else { return };
+    // 后台任务快照(2026-11-26 用户:「有后台任务进行中,孵化也不该进发送,要等后台完成」):
+    // claude `background_tasks_changed` 是**权威快照**(任务启动/完成/变化时推,含 result 之后的
+    // 空闲期)。不改语义态(kind 照常 Finished/Idle 流转,classify 也会忽略它),但驱动两件事:
+    // ①conductor 侧 bg 计数——孵化补投/P4a 领取的守门(bg>0 = 会话仍被占,不投);
+    // ②计数归零时补投触发——后台完成是「空闲事件」,kind 不变不会走终态钩子,不在此触发
+    // 排队条目会死等。与 Idle 流转同款(排队优先,P4a 直投领取随后;pipeline 关则零开销早退)。
+    if provider == "claude"
+        && payload.get("kind").and_then(|v| v.as_str()) == Some("background_tasks_changed")
+    {
+        let n = payload
+            .get("tasks")
+            .and_then(|t| t.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let became_idle = {
+            let Some(state) = app.try_state::<ConductorState>() else { return };
+            let Ok(mut data) = state.0.lock() else { return };
+            let was = data.bg_tasks.insert(super::skey(project_id, tab_id), n);
+            was.is_some_and(|w| w > 0) && n == 0
+        };
+        if became_idle {
+            let app = app.clone();
+            let project_id = project_id.to_string();
+            let tab_id = tab_id.to_string();
+            tauri::async_runtime::spawn(async move {
+                super::pipeline::dispatch_queued(&app, &project_id, &tab_id).await;
+                super::pipeline::pick_after_direct(&app, &project_id, &tab_id).await;
+            });
+        }
+        return;
+    }
     // 项目级指挥台开关:静音项目的帧直接丢弃——不出会话卡/不计徽标/不产建议/
     // 不验收/不代批(黑名单口径,人手动投递不受影响)。
     {
@@ -418,11 +449,9 @@ fn collect_beats(
         }
         _ => {}
     }
-    // 入环形缓冲(新的在后,挤最旧)+ XP 总账累加(2026-11-19 记录化:后端权威,
-    // 权重表与前端同口径;脏标记交 30s persist loop 批量落盘)。
+    // 入环形缓冲(新的在后,挤最旧;脏标记交 30s persist loop 批量落盘)。
     for beat in &out {
         data.tool_beats.push_back(beat.clone());
-        data.stage_xp += stage_beat_weight(&beat.tool);
     }
     while data.tool_beats.len() > TOOL_BEATS {
         data.tool_beats.pop_front();

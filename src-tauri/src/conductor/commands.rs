@@ -271,7 +271,7 @@ pub fn conductor_snapshot(
     };
 
     // 2) conductor 侧:prune → 计数 → ack → 快照行。短锁内完成同步操作即释放。
-    let (pre_count, rows, inbox, decisions, memories, auto_approvals, brain_error, plans, pending_verdicts, tool_beats, stage_xp, disk) = {
+    let (pre_count, rows, inbox, decisions, memories, auto_approvals, brain_error, plans, pending_verdicts, tool_beats, disk) = {
         let mut data = conductor
             .0
             .lock()
@@ -303,9 +303,7 @@ pub fn conductor_snapshot(
         // Agent 实况拍(2026-11-19,新的在前;记录化后导出扩到 80 = 前端归并 cap 同宽):
         // 实况大屏冷启动基线;之后增量走 conductor-tool-event,前端按 seq 归并。
         let tool_beats: Vec<_> = data.tool_beats.iter().rev().take(80).cloned().collect();
-        // 实况 XP 总账(2026-11-19 记录化):跨重启累计的游戏进度权威值。
-        let stage_xp = data.stage_xp;
-        (pre_count, rows, inbox, decisions, memories, auto_approvals, data.last_brain_error.clone(), plans, pending_verdicts, tool_beats, stage_xp, snapshot_disk(&data))
+        (pre_count, rows, inbox, decisions, memories, auto_approvals, data.last_brain_error.clone(), plans, pending_verdicts, tool_beats, snapshot_disk(&data))
     };
     // ack 水位落盘(失败不阻断快照,重启后徽标口径最多回退一次)。
     if let Err(e) = save_disk(&app, &disk) {
@@ -341,20 +339,17 @@ pub fn conductor_snapshot(
         "pendingVerdicts": serde_json::to_value(&pending_verdicts).unwrap_or_default(),
         // Agent 实况拍(新的在前):左栏「Agent 实况」面板冷启动基线。
         "toolBeats": tool_beats,
-        // 实况 XP 总账(前端 StageConsole 冷启动起步值)。
-        "stageXp": stage_xp,
         "generatedMs": now,
     }))
 }
 
-/// Agent 实况拍只读拉取(2026-11-19,底部微条冷启动基线):最近 80 拍 + XP 总账,
+/// Agent 实况拍只读拉取(2026-11-19,底部微条冷启动基线):最近 80 拍,
 /// 新的在前。与 `conductor_snapshot` 的区别 = **无 ack 副作用**——主窗口拉快照会
 /// 推进徽标已读水位(等于替人「看了」),微条只需要拍数据,绝不碰水位/会话表。
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StageBeatsReadonly {
     pub beats: Vec<super::ToolBeat>,
-    pub xp: u64,
 }
 
 #[tauri::command]
@@ -365,7 +360,6 @@ pub fn conductor_tool_beats(conductor: State<'_, ConductorState>) -> Result<Stag
         .map_err(|e| format!("conductor lock: {e}"))?;
     Ok(StageBeatsReadonly {
         beats: data.tool_beats.iter().rev().take(80).cloned().collect(),
-        xp: data.stage_xp,
     })
 }
 
@@ -404,7 +398,10 @@ pub async fn open_conductor_window(
     .min_inner_size(680.0, 480.0)
     .decorations(false)
     .center()
-    .visible(false);
+    .visible(false)
+    // WebView2 参数/窗口底色与其他建窗点严格同值(见 windows.rs BROWSER_ARGS 注释)。
+    .additional_browser_args(crate::windows::BROWSER_ARGS)
+    .background_color(crate::windows::WINDOW_BG.into());
     let win = builder.build().map_err(|e| {
         log::error!("open_conductor_window: build failed: {e}");
         e.to_string()
@@ -460,20 +457,24 @@ pub async fn open_stage_window(app: AppHandle, conductor: State<'_, ConductorSta
         let _ = win.set_focus();
         return Ok(STAGE_WINDOW_LABEL.to_string());
     }
-    // 游戏台:默认 760×720;最小尺寸抬高(2026-11-19 用户:「设置最小宽度,内部 UI
-    // 不被压缩」)——引擎舞台/4 图表横排在 900 以下会挤成一团,900×640 保布局成立。
+    // 数据面板(2026-11-27 从游戏台改为 UsagePanel 用量面板,用户:「实况没啥用,不如
+    // 直接的数据面板」):默认 1180×780(面板有趋势图/表格,窄了挤;与指挥窗同款);
+    // 最小尺寸沿用 900×640。存过 bounds 的照常恢复。
     let saved = conductor.0.lock().ok().and_then(|data| data.stage_bounds);
     let builder = WebviewWindowBuilder::new(
         &app,
         STAGE_WINDOW_LABEL,
         WebviewUrl::App("index.html".into()),
     )
-    .title("txuyStudio Agent Stage")
-    .inner_size(760.0, 720.0)
+    .title("txuyStudio 数据面板")
+    .inner_size(1180.0, 780.0)
     .min_inner_size(900.0, 640.0)
     .decorations(false)
     .center()
-    .visible(false);
+    .visible(false)
+    // WebView2 参数/窗口底色与其他建窗点严格同值(见 windows.rs BROWSER_ARGS 注释)。
+    .additional_browser_args(crate::windows::BROWSER_ARGS)
+    .background_color(crate::windows::WINDOW_BG.into());
     let win = builder.build().map_err(|e| {
         log::error!("open_stage_window: build failed: {e}");
         e.to_string()
@@ -537,6 +538,7 @@ pub(crate) async fn send_to_session(app: &AppHandle, project_id: &str, tab_id: &
             project_id.to_string(),
             tab_id.to_string(),
             text.to_string(),
+            None, // attachments:机器投递纯文本
             None,
             // 补发 user 事件(前端无乐观插入点,不补发消息流看不见)+ 不登记人触达
             // (机器投递,防占用锁/建议抑制被污染)。
@@ -560,6 +562,7 @@ pub(crate) async fn send_to_session(app: &AppHandle, project_id: &str, tab_id: &
             tab_id.to_string(),
             project_root(app, project_id),
             text.to_string(),
+            None, // attachments:机器投递纯文本
             None, // sandbox
             None, // permission
             None, // model
@@ -605,6 +608,7 @@ pub(crate) async fn send_to_session(app: &AppHandle, project_id: &str, tab_id: &
                 project_id.to_string(),
                 tab_id.to_string(),
                 text.to_string(),
+                None, // attachments:机器投递纯文本
                 None,
                 Some(uuid::Uuid::new_v4().to_string()), // 补发 user 事件
                 Some(false),                            // human_touch:机器投递
@@ -621,6 +625,7 @@ pub(crate) async fn send_to_session(app: &AppHandle, project_id: &str, tab_id: &
                 tab_id.to_string(),
                 cwd,
                 text.to_string(),
+                None, // attachments:机器投递纯文本
                 None,
                 None,
                 None,
@@ -734,6 +739,87 @@ pub fn conductor_inbox_add(
     Ok(item)
 }
 
+/// pane 直投孵化(2026-11-26 用户:「消息框输入消息,按钮自动放入该项目的孵化,能看
+/// 到列表随时取消,防止用户介入」):AI pane 输入框把消息一键排队成孵化条目——**不
+/// 立即发送、不打断正在跑的轮次**,等该会话空闲终态(Finished/Idle)自动补投。
+/// 与 inbox_add+dispatch 组合的区别:dispatch 走占用锁且不看会话 Running,会把消息
+/// 挤进进行中的轮次;本命令直接置 Queued(「人已确认意图的延迟执行」,与
+/// queue_when_occupied 排队同语义)——补投链 dispatch_queued 的 idle 守门天然保证
+/// 「空闲才投」。不查总闸/pipeline 开关/mute(人主动行为,与手动投递同口径)。
+/// 置位后立即试一次补投:会话空闲则观感 = 直接发送,Running 则静默等终态钩子。
+#[tauri::command]
+pub async fn conductor_inbox_incubate(
+    app: AppHandle,
+    conductor: State<'_, ConductorState>,
+    text: String,
+    project_id: String,
+    tab_id: String,
+) -> Result<InboxItem, String> {
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err("内容为空".to_string());
+    }
+    let item = InboxItem {
+        id: uuid::Uuid::new_v4().to_string(),
+        text,
+        project_id: Some(project_id.clone()),
+        session_id: Some(tab_id.clone()),
+        created_ms: now_ms(),
+        status: InboxStatus::Queued,
+        targets: vec![InboxTarget { project_id: project_id.clone(), tab_id: tab_id.clone() }],
+        repeat_minutes: None,
+        repeat_enabled: false,
+        next_run_ms: 0,
+        dispatch_count: 0,
+        last_dispatch_ms: 0,
+        fail_streak: 0,
+        permission_ceiling: None,
+        acceptance: None,
+    };
+    let count = {
+        let mut data = conductor.0.lock().map_err(|e| format!("conductor lock: {e}"))?;
+        data.inbox.insert(0, item.clone());
+        if data.inbox.len() > INBOX_CAP {
+            data.inbox.truncate(INBOX_CAP);
+        }
+        let c = attention_count(&data);
+        let disk = snapshot_disk(&data);
+        drop(data);
+        save_disk(&app, &disk)
+            .map_err(|e| log::warn!("conductor: incubate persist failed: {e}"))
+            .ok();
+        c
+    };
+    emit_event(&app, count, "inbox");
+    // 立即试补投(锁外):空闲即投出(观感 = 直接发送,含未启动会话按需拉起);Running
+    // 静默返回,等终态钩子(events.rs Finished/Idle → dispatch_queued)。
+    super::pipeline::dispatch_queued(&app, &project_id, &tab_id).await;
+    Ok(item)
+}
+
+/// pane 孵化列表只读查询(2026-11-26):targets 命中该会话的 Pending+Queued 条目,
+/// 创建时间正序(先孵先投;inbox 新的在前 → 正序取)。无 ack 副作用(对齐
+/// conductor_tool_beats 先例:主窗口 pane 可安全拉取,不推进徽标已读水位)。
+#[tauri::command]
+pub fn conductor_inbox_pending_for(
+    conductor: State<'_, ConductorState>,
+    project_id: String,
+    tab_id: String,
+) -> Result<Vec<InboxItem>, String> {
+    let data = conductor.0.lock().map_err(|e| format!("conductor lock: {e}"))?;
+    let mut items: Vec<InboxItem> = data
+        .inbox
+        .iter()
+        .filter(|i| {
+            matches!(i.status, InboxStatus::Pending | InboxStatus::Queued)
+                && i.targets.iter().any(|t| t.project_id == project_id && t.tab_id == tab_id)
+        })
+        .cloned()
+        .collect();
+    items.sort_by_key(|i| i.created_ms);
+    Ok(items)
+}
+
 /// LLM 路由:判断碎片最相关的项目(总闸开才可用;失败/无法判断 = 交人手选)。
 #[tauri::command]
 pub async fn conductor_inbox_route(app: AppHandle, conductor: State<'_, ConductorState>, id: String) -> Result<Value, String> {
@@ -836,6 +922,62 @@ pub async fn conductor_inbox_requeue(
 /// - 全部失败 → 返回最后一个错误,条目状态不变(可重试)。
 ///
 /// **可重复投递**(2026-11-12):Pending / Dispatched / Done 都允许再投;仅 Dismissed 拒绝。
+/// 编辑孵化条目(2026-12-07 用户需求:「孵化任务再没投递出去的情况下,也支持编辑」):
+/// Pending/Queued 可改 text/targets/acceptance/permission_ceiling(Dispatched 及之后拒
+/// ——已投出的活改本地副本无意义);未传字段保持原值。改动即落盘 + 广播刷新。
+#[tauri::command]
+pub async fn conductor_inbox_update(
+    app: AppHandle,
+    conductor: State<'_, ConductorState>,
+    id: String,
+    text: Option<String>,
+    targets: Option<Vec<InboxTarget>>,
+    acceptance: Option<String>,
+    permission_ceiling: Option<permissions::Level>,
+) -> Result<Value, String> {
+    let count = {
+        let mut data = conductor.0.lock().map_err(|e| format!("conductor lock: {e}"))?;
+        let Some(item) = data.inbox.iter_mut().find(|i| i.id == id) else {
+            return Err("条目不存在".to_string());
+        };
+        if !matches!(item.status, InboxStatus::Pending | InboxStatus::Queued) {
+            return Err("已投出的条目不可编辑(重新入队后再改)".to_string());
+        }
+        if let Some(text) = text {
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                return Err("内容为空".to_string());
+            }
+            item.text = text;
+        }
+        if let Some(mut targets) = targets {
+            targets.dedup_by(|a, b| a == b);
+            targets.retain(|t| !t.project_id.is_empty() && !t.tab_id.is_empty());
+            if targets.is_empty() {
+                return Err("目标列表为空".to_string());
+            }
+            // 兼容字段同步末位目标(与 add 同口径,路由回填不冲突)。
+            item.project_id = targets.last().map(|t| t.project_id.clone()).or_else(|| item.project_id.clone());
+            item.session_id = targets.last().map(|t| t.tab_id.clone()).or_else(|| item.session_id.clone());
+            item.targets = targets;
+        }
+        if let Some(acceptance) = acceptance {
+            let a = acceptance.trim().to_string();
+            item.acceptance = (!a.is_empty()).then_some(a);
+        }
+        if let Some(ceiling) = permission_ceiling {
+            item.permission_ceiling = Some(ceiling);
+        }
+        let c = attention_count(&data);
+        let disk = snapshot_disk(&data);
+        drop(data);
+        save_disk(&app, &disk).map_err(|e| log::warn!("conductor: inbox update persist failed: {e}")).ok();
+        c
+    };
+    emit_event(&app, count, "inbox");
+    Ok(json!({ "ok": true }))
+}
+
 #[tauri::command]
 pub async fn conductor_inbox_dispatch(
     app: AppHandle,
@@ -1243,6 +1385,50 @@ pub fn conductor_inbox_remove(
         snapshot_disk(&data)
     };
     save_disk(&app, &disk)
+}
+
+/// 手动排序驿站条目(2026-12-07 用户:「堆栈里面的执行顺序我可以手动调整」):
+/// `up`=向列表顶部移一位,`down`=向底部。仅在**可排序子序列**(Pending+Queued)内
+/// 移动——与相邻待投条目交换数组位置,已投出/已完结条目不参与也不被跨过打乱。
+/// 投递链(position 顶部优先,2026-12-07 同批改)按此顺序领取:排最前的先投。
+#[tauri::command]
+pub fn conductor_inbox_move(
+    app: AppHandle,
+    conductor: State<'_, ConductorState>,
+    id: String,
+    direction: String,
+) -> Result<(), String> {
+    let count;
+    let disk = {
+        let mut data = conductor.0.lock().map_err(|e| format!("conductor lock: {e}"))?;
+        // 可排序下标序列(数组序;数组头 = 列表顶部 = 最新)。
+        let sort_idx: Vec<usize> = data
+            .inbox
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i.status, InboxStatus::Pending | InboxStatus::Queued))
+            .map(|(ix, _)| ix)
+            .collect();
+        let pos = sort_idx
+            .iter()
+            .position(|&ix| data.inbox[ix].id == id)
+            .ok_or_else(|| "条目不存在或不可排序(已投出/已完结)".to_string())?;
+        let target = match direction.as_str() {
+            "up" if pos > 0 => Some(pos - 1),
+            "down" if pos + 1 < sort_idx.len() => Some(pos + 1),
+            _ => None,
+        };
+        if let Some(np) = target {
+            data.inbox.swap(sort_idx[pos], sort_idx[np]);
+        }
+        count = attention_count(&data);
+        snapshot_disk(&data)
+    };
+    save_disk(&app, &disk)
+        .map_err(|e| log::warn!("conductor: inbox move persist failed: {e}"))
+        .ok();
+    emit_event(&app, count, "inbox");
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 决策卡

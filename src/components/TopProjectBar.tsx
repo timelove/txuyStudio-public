@@ -310,41 +310,13 @@ function ConductorEntry() {
 }
 
 /**
- * Agent 实况独立窗入口(2026-11-19,顶栏常驻):点击开/聚焦实况游戏台大屏
- * (label `agent-stage`)。窗口「关闭 = 隐藏」与指挥窗同款,本入口是重开点。
- * 徽标 = 最近 60s 拍数(conductor-tool-event 实时推送,不拉快照)。
+ * 数据面板独立窗入口(顶栏常驻;2026-11-27 从 Agent 实况游戏台改为数据面板,用户:
+ * 「实况没啥用,不如直接的数据面板」):点击开/聚焦数据面板窗(label `agent-stage`
+ * 不变,内容 = UsagePanel 用量面板)。窗口「关闭 = 隐藏」与指挥窗同款,本入口是
+ * 重开点。原拍数徽标/工具事件订阅随游戏台退役删除(数据面板无拍概念)。
  */
 function StageEntry() {
   const { t } = useTranslation();
-  const [hot, setHot] = useState(0);
-  useEffect(() => {
-    let cancelled = false;
-    let unlisten: (() => void) | undefined;
-    // 拍事件里带的是增量帧,不是全量;热度徽标只在有新拍时闪一下(15s 后自清),
-    // 避免为计数再订阅全量快照(快照有 ack 副作用)。
-    let decay = 0;
-    listen<{ beats?: unknown[] }>("conductor-tool-event", (e) => {
-      if (cancelled) return;
-      const now = Date.now();
-      if (e.payload?.beats?.length) {
-        decay = now + 15_000;
-        setHot((n) => Math.min(n + e.payload!.beats!.length, 99));
-      }
-    })
-      .then((u) => {
-        if (cancelled) u();
-        else unlisten = u;
-      })
-      .catch(() => {}); // 非 Tauri 环境:静默
-    const id = window.setInterval(() => {
-      if (Date.now() > decay) setHot(0);
-    }, 5_000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(id);
-      unlisten?.();
-    };
-  }, []);
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -358,15 +330,14 @@ function StageEntry() {
           aria-label={t("topbar.stage")}
           className="mx-chip relative mr-1 flex h-[length:var(--mx-tab-h)] w-[length:var(--mx-tab-h)] cursor-pointer items-center justify-center bg-[var(--mx-surface-soft)] text-[var(--mx-muted)] hover:bg-[var(--mx-hover-bg)] hover:text-[var(--mx-text)]"
         >
-          {/* 像素闪电图标(实况游戏台:每次工具调用一拍)。 */}
+          {/* 柱状图图标(数据面板:用量/请求/模型/成本)。 */}
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+            <path d="M3 3v18h18" />
+            <path d="M7 15v-4" />
+            <path d="M11 15V8" />
+            <path d="M15 15v-6" />
+            <path d="M19 15V5" />
           </svg>
-          {hot > 0 && (
-            <span className="absolute -right-1 -top-1 min-w-[15px] rounded-full bg-[var(--mx-accent)] px-[3px] text-center text-[9px] font-bold leading-[15px] text-white">
-              {hot > 99 ? "99+" : hot}
-            </span>
-          )}
         </button>
       </TooltipTrigger>
       <TooltipContent>{t("topbar.stage")}</TooltipContent>
